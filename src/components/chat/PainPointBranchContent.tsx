@@ -7,6 +7,7 @@ interface PainPointBranchContentProps {
   onWorkflowButtonClick: (message: string) => void;
   onRegenerateResponse: (messageIndex: number) => void;
   isLoading: boolean;
+  // 从主组件传入的检测函数
   isLLM3Stage: (message: Message) => boolean;
   isContentStrategyStage: (message: Message) => boolean;
   isFinalContentStage: (message: Message) => boolean;

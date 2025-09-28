@@ -1443,522 +1443,1621 @@ export function DifyChatInterface({
     }
   };
 
-  // 🔧 处理流式响应（包含工作流节点事件）
+  // 处理工作流流式响应 - 修复SSE解析和会话管理问题
   const handleWorkflowStream = async (response: Response, messageContent: string) => {
-    if (!response.body) {
-      throw new Error('No response body available for streaming');
-    }
+    console.log('[Chat Debug] Starting workflow stream processing');
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error('无法获取响应流');
 
-    const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    let assistantMessageId = generateUUID();
-    let assistantContent = '';
-    let bufferContent = '';
-    let detectedConversationId: string | null = null;
-    let streamError: string | null = null;
-    let finalUsageData: any = null;
-
-    // 🔍 预先添加用户消息到界面
-    const userMessageId = generateUUID();
-    const userMessage: Message = {
-      id: userMessageId,
-      content: messageContent,
-      role: 'user',
-      timestamp: new Date()
-    };
-
-    setMessages(prev => [...prev, userMessage]);
+    let buffer = '';
+    let finalResponse = '';
+    let detectedConversationId = conversationId; // 保持会话ID连续性
+    
+    // 🔧 修复：优化SSE解析参数
+    const STREAM_TIMEOUT_MS = 5 * 60 * 1000; // 5分钟超时
+    const MAX_ITERATIONS = 10000; // 最大迭代次数防止无限循环
+    const STALL_TIMEOUT_MS = 90 * 1000; // 90秒无数据则认为停滞 (增加到90秒适应复杂工作流)
+    
+    let iterationCount = 0;
+    let lastProgressTime = Date.now();
+    let hasReceivedData = false;
+    let processedDataCount = 0; // 跟踪处理的数据块数量
+    let messageEndReceived = false; // 标记是否收到message_end事件
+    let tokenUsageProcessed = false; // 标记是否已处理token计费
 
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      // 创建超时控制器
+      const streamController = new AbortController();
+      const streamTimeoutId = setTimeout(() => {
+        console.warn('[Chat Debug] Stream timeout after 5 minutes');
+        streamController.abort();
+      }, STREAM_TIMEOUT_MS);
 
-        const chunk = decoder.decode(value, { stream: true });
-        bufferContent += chunk;
+      // 包装流读取以支持超时
+      const readWithTimeout = async () => {
+        return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+          const timeoutId = setTimeout(() => {
+            reject(new Error('Stream read timeout'));
+          }, STALL_TIMEOUT_MS);
 
-        // 处理多个完整的事件行
-        const lines = bufferContent.split('\n');
-        bufferContent = lines.pop() || ''; // 保留可能不完整的最后一行
+          reader.read().then((result) => {
+            clearTimeout(timeoutId);
+            resolve(result);
+          }).catch((error) => {
+            clearTimeout(timeoutId);
+            reject(error);
+          });
+        });
+      };
 
-        for (const line of lines) {
-          if (!line.trim()) continue;
+      while (iterationCount < MAX_ITERATIONS) {
+        iterationCount++;
+        
+        // 检查是否被中止
+        if (streamController.signal.aborted) {
+          console.warn('[Chat Debug] Stream processing aborted due to timeout');
+          throw new Error('流处理超时（5分钟）');
+        }
+
+        // 检查停滞时间
+        const currentTime = Date.now();
+        if (hasReceivedData && (currentTime - lastProgressTime) > STALL_TIMEOUT_MS) {
+          console.warn('[Chat Debug] Stream stalled for 90 seconds, breaking loop');
+          throw new Error('流式响应停滞，可能服务器连接异常');
+        }
+
+        let result;
+        try {
+          result = await readWithTimeout();
+        } catch (readError) {
+          console.error('[Chat Debug] Stream read error:', readError);
+          if (hasReceivedData && finalResponse.trim()) {
+            // 如果已有数据，尝试优雅降级
+            console.log('[Chat Debug] Graceful degradation with existing data');
+            break;
+          }
+          throw new Error('流读取失败：' + (readError instanceof Error ? readError.message : '未知错误'));
+        }
+
+        const { done, value } = result;
+        
+        if (done) {
+          console.log('[Chat Debug] Stream naturally ended after', iterationCount, 'iterations');
+          break;
+        }
+
+        if (value && value.length > 0) {
+          hasReceivedData = true;
+          lastProgressTime = currentTime;
           
-          // SSE格式：data: {json}
-          if (line.startsWith('data: ')) {
+          // 🔧 修复：添加原始数据调试日志
+          const chunk = decoder.decode(value, { stream: true });
+          console.log('[Chat Debug] Raw chunk received:', {
+            length: chunk.length,
+            preview: chunk.substring(0, 200) + (chunk.length > 200 ? '...' : ''),
+            iteration: iterationCount
+          });
+          
+          buffer += chunk;
+          
+          // 🔧 修复：检测响应格式 - SSE还是普通JSON
+          const processedLines: string[] = [];
+          
+          // 如果chunk看起来是完整的JSON而不是SSE格式
+          if (chunk.trim().startsWith('{') && !chunk.includes('data:')) {
+            console.log('[Chat Debug] Detected JSON response format, processing as single block');
             try {
-              const jsonStr = line.substring(6);
-              
-              // 跳过结束标记
-              if (jsonStr === '[DONE]' || jsonStr.includes('[DONE]')) {
-                console.log('[Stream] 🏁 接收到结束标记，流结束');
-                continue;
+              const parsed = JSON.parse(chunk.trim());
+              // 直接处理JSON响应
+              if (parsed.answer) {
+                finalResponse += parsed.answer;
+                console.log('[Chat Debug] Added JSON answer to final response:', parsed.answer.substring(0, 100) + '...');
+                
+                // 标记为已收到内容
+                hasReceivedData = true;
               }
 
-              const data = JSON.parse(jsonStr);
-              console.log('[Stream] 📦 收到数据包:', {
-                event: data.event,
-                conversation_id: data.conversation_id,
-                hasAnswer: !!data.answer,
-                answerLength: data.answer?.length
-              });
-
-              // 🔧 修复：始终检查并更新conversation_id
-              if (data.conversation_id && data.conversation_id !== conversationId) {
-                console.log('[Stream] 🆔 更新conversation_id:', data.conversation_id);
-                detectedConversationId = data.conversation_id;
-                setConversationId(data.conversation_id);
+              // 🔧 修复：处理JSON响应中的usage信息（积分扣除的关键修复）
+              if (parsed.metadata?.usage && !tokenUsageProcessed) {
+                console.log('[Token] ✅ Processing JSON response token usage:', parsed.metadata.usage);
+                tokenUsageProcessed = true; // 标记已处理，避免重复计费
                 
-                if (typeof window !== 'undefined') {
-                  localStorage.setItem('dify_conversation_id', data.conversation_id);
-                  localStorage.setItem('dify_conversation_id_streaming', data.conversation_id);
+                try {
+                  // 异步处理token使用，不阻塞UI
+                  processTokenUsage(
+                    parsed.metadata.usage,
+                    parsed.conversation_id,
+                    parsed.message_id || `json_response_${Date.now()}`,
+                    extractModelFromResponse(parsed, 'json_blocking') || 'dify-blocking'
+                  ).then(result => {
+                    if (result.success) {
+                      console.log('[Token] ✅ Successfully processed JSON response token usage:', result.newBalance);
+                    } else {
+                      console.warn('[Token] ❌ Failed to process JSON response token usage:', result.error);
+                    }
+                  }).catch(error => {
+                    console.error('[Token] ❌ Error processing JSON response token usage:', error);
+                  });
+                } catch (tokenError) {
+                  console.error('[Token] ❌ Error preparing JSON response token usage:', tokenError);
                 }
               }
+              
+              // 🎯 处理工作流开始事件 - 预先显示所有节点
+              if (parsed.event === 'workflow_started' && parsed.data?.nodes) {
+                console.log('[Workflow] 🚀 工作流已开始，预加载所有节点:', parsed.data.nodes);
+                
+                // 预先添加所有节点到UI中
+                parsed.data.nodes.forEach((nodeInfo: any, index: number) => {
+                  updateWorkflowProgress({
+                    nodeId: nodeInfo.node_id || `node_${index}`,
+                    nodeName: nodeInfo.title || nodeInfo.node_name || `节点 ${index + 1}`,
+                    nodeTitle: nodeInfo.title || nodeInfo.node_name,
+                    nodeType: nodeInfo.node_type || 'unknown',
+                    status: 'waiting',
+                    startTime: undefined
+                  });
+                });
 
-              // 处理不同类型的流事件
-              switch (data.event) {
-                case 'message':
-                case 'agent_message':
-                  // 增量更新助手消息内容
-                  if (data.answer) {
-                    assistantContent += data.answer;
-                    
-                    // 实时更新消息显示
-                    setMessages(prev => {
-                      const existingIndex = prev.findIndex(m => m.id === assistantMessageId);
-                      const assistantMessage: Message = {
-                        id: assistantMessageId,
-                        content: assistantContent,
-                        role: 'assistant',
-                        timestamp: new Date(),
-                        metadata: { messageId: data.message_id }
-                      };
+                // 设置工作流状态并清理预备节点
+                setWorkflowState(prev => ({
+                  ...prev,
+                  isWorkflow: true,
+                  totalNodes: parsed.data.nodes.length,
+                  nodes: prev.nodes.filter(node => node.nodeId !== 'preparing') // 清理预备节点
+                }));
+              }
 
-                      if (existingIndex >= 0) {
-                        const newMessages = [...prev];
-                        newMessages[existingIndex] = assistantMessage;
-                        return newMessages;
-                      } else {
-                        return [...prev, assistantMessage];
-                      }
-                    });
+              // 处理工作流事件 - 修复事件数据结构
+              if (parsed.event === 'node_started' && parsed.data?.node_id) {
+                console.log('[Chat Debug] Workflow node started:', parsed.data.node_id, parsed.data.title);
+                
+                // 🔍 尝试从node_started事件中提取模型信息
+                console.log('[Model Extraction] Node started - 详细数据分析:', {
+                  node_id: parsed.data.node_id,
+                  node_type: parsed.data.node_type,
+                  node_title: parsed.data.title,
+                  node_data_keys: Object.keys(parsed.data || {}),
+                  full_node_data: parsed.data,
+                  possible_model_fields: {
+                    'data.model': parsed.data.model,
+                    'data.llm_model': parsed.data.llm_model,
+                    'data.model_name': parsed.data.model_name,
+                    'data.provider': parsed.data.provider,
+                    'data.model_config': parsed.data.model_config,
+                    'data.model_provider': parsed.data.model_provider,
+                    'data.inputs': parsed.data.inputs,
+                    'data.outputs': parsed.data.outputs,
+                    'data.metadata': parsed.data.metadata
                   }
-                  break;
+                });
+                
+                updateWorkflowProgress({
+                  nodeId: parsed.data.node_id,
+                  nodeName: parsed.data.title || parsed.data.node_id,
+                  nodeTitle: parsed.data.title,
+                  nodeType: parsed.data.node_type,
+                  status: 'running',
+                  startTime: new Date()
+                });
+                
+                // 🆕 如果这是第一个节点且还没有设置工作流状态，自动设置并清理预备节点
+                setWorkflowState(prev => {
+                  if (!prev.isWorkflow) {
+                    console.log('[Workflow] 🔄 自动启用工作流模式（检测到节点开始）');
+                    return {
+                      ...prev,
+                      isWorkflow: true,
+                      nodes: prev.nodes.filter(node => node.nodeId !== 'preparing') // 清理预备节点
+                    };
+                  } else {
+                    // 如果已经是工作流模式，也清理预备节点
+                    return {
+                      ...prev,
+                      nodes: prev.nodes.filter(node => node.nodeId !== 'preparing')
+                    };
+                  }
+                });
+              }
+              
+              if (parsed.event === 'node_finished' && parsed.data?.node_id) {
+                console.log('[Chat Debug] Workflow node finished:', parsed.data.node_id, parsed.data.status);
+                
+                // 🔍 从node_finished事件中提取模型信息（最有可能包含usage数据）
+                console.log('[Model Extraction] Node finished - 寻找模型和usage信息:', {
+                  node_id: parsed.data.node_id,
+                  node_type: parsed.data.node_type,
+                  node_status: parsed.data.status,
+                  node_data_keys: Object.keys(parsed.data || {}),
+                  full_node_data: parsed.data,
+                  usage_info: parsed.data.usage || parsed.data.metadata?.usage,
+                  model_extraction_attempts: {
+                    'data.model': parsed.data.model,
+                    'data.llm_model': parsed.data.llm_model,
+                    'data.model_name': parsed.data.model_name,
+                    'data.provider': parsed.data.provider,
+                    'data.model_config': parsed.data.model_config,
+                    'data.usage.model': parsed.data.usage?.model,
+                    'data.metadata.usage.model': parsed.data.metadata?.usage?.model,
+                    'data.execution_metadata': parsed.data.execution_metadata,
+                    'data.outputs': parsed.data.outputs
+                  }
+                });
+                
+                updateWorkflowProgress({
+                  nodeId: parsed.data.node_id,
+                  nodeName: parsed.data.title || parsed.data.node_id,
+                  nodeTitle: parsed.data.title,
+                  nodeType: parsed.data.node_type,
+                  status: parsed.data.status === 'succeeded' ? 'completed' : 'failed',
+                  endTime: new Date()
+                });
+              } else if (parsed.event === 'node_failed' && parsed.data?.node_id) {
+                console.log('[Chat Debug] Node failed:', parsed.data.node_id, parsed.data.error);
+                updateWorkflowProgress({
+                  nodeId: parsed.data.node_id,
+                  status: 'failed',
+                  endTime: new Date(),
+                  error: parsed.data.error || '节点执行失败'
+                });
+              }
+              
+              // 继续处理下一个chunk
+              continue;
+            } catch (jsonError) {
+              console.warn('[Chat Debug] Failed to parse as JSON, falling back to SSE processing:', jsonError);
+            }
+          }
+          
+          // 传统SSE格式处理
+          let lineEndIndex;
+          while ((lineEndIndex = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.substring(0, lineEndIndex).trim();
+            if (line) {
+              processedLines.push(line);
+            }
+            buffer = buffer.substring(lineEndIndex + 1);
+          }
 
-                case 'node_started':
-                  // 工作流节点开始
-                  console.log('[Workflow] 🚀 节点开始:', data.data?.node_id);
-                  if (data.data?.node_id) {
+          console.log('[Chat Debug] Processing', processedLines.length, 'complete lines, iteration', iterationCount, 'remaining buffer:', buffer.length);
+
+          for (const line of processedLines) {
+            // 🔧 修复：增强data:前缀识别和处理
+            if (line.startsWith('data:')) {
+              const data = line.substring(5).trim(); // 使用substring而不是slice，更明确
+              
+              if (data === '[DONE]') {
+                console.log('[Chat Debug] Stream ended with [DONE], finalResponse length:', finalResponse.length);
+                clearTimeout(streamTimeoutId);
+                // 流结束，添加最终消息 - 确保会话ID连续性
+                if (finalResponse.trim()) {
+                  const assistantMessage: Message = {
+                    id: `assistant_${Date.now()}`,
+                    content: finalResponse.trim(),
+                    role: 'assistant',
+                    timestamp: new Date(),
+                  };
+                  setMessages(prev => [...prev, assistantMessage]);
+                  console.log('[Chat Debug] Added assistant message from stream with conversation ID:', detectedConversationId);
+                  
+                  // 🤖 检测并自动处理确认阶段（第一处，保留）
+                  if (isInfoCollectionConfirmationStage(assistantMessage)) {
+                    console.log('🤖 [Auto] 检测到确认阶段，准备自动继续');
+                    setTimeout(() => {
+                      autoConfirmPainPointGeneration();
+                    }, 1000);
+                  }
+                  
+                  // 保存会话ID到localStorage
+                  if (detectedConversationId) {
+                    localStorage.setItem('dify_conversation_id', detectedConversationId);
+                    console.log('[Chat Debug] Saved conversation ID to localStorage:', detectedConversationId);
+                  }
+                } else {
+                  console.warn('[Chat Debug] Stream completed but no content accumulated, using fallback');
+                  // 触发回退机制 - 抛出错误让外层 catch 处理
+                  throw new Error('流式响应未获取到内容');
+                }
+                return;
+              }
+
+              if (data) {
+                processedDataCount++;
+                try {
+                  const parsed = JSON.parse(data);
+                  console.log('[Chat Debug] Parsed stream data:', {
+                    event: parsed.event,
+                    hasAnswer: !!parsed.answer,
+                    answerLength: parsed.answer?.length || 0,
+                    conversationId: parsed.conversation_id,
+                    messageId: parsed.message_id,
+                    iteration: iterationCount,
+                    dataBlockIndex: processedDataCount
+                  });
+                  
+                  // 🔧 修复：保持会话连续性 - 只在第一次或明确不同时更新会话ID
+                  if (parsed.conversation_id && 
+                      (!detectedConversationId || parsed.conversation_id !== detectedConversationId)) {
+                    console.log('[Chat Debug] Updating conversation ID from', detectedConversationId, 'to', parsed.conversation_id);
+                    detectedConversationId = parsed.conversation_id;
+                    setConversationId(parsed.conversation_id);
+                    
+                    // Store conversation ID for continuity
+                    if (typeof window !== 'undefined') {
+                      localStorage.setItem('dify_conversation_id', parsed.conversation_id);
+                      console.log('[Chat Debug] Stored streaming conversation ID:', parsed.conversation_id);
+                    }
+                  }
+
+                  // 🎯 处理工作流开始事件 - 预先显示所有节点 (SSE path)
+                  if (parsed.event === 'workflow_started' && parsed.data?.nodes) {
+                    console.log('[Workflow] 🚀 工作流已开始，预加载所有节点 (SSE path):', parsed.data.nodes);
+                    
+                    // 预先添加所有节点到UI中
+                    parsed.data.nodes.forEach((nodeInfo: any, index: number) => {
+                      updateWorkflowProgress({
+                        nodeId: nodeInfo.node_id || `node_${index}`,
+                        nodeName: nodeInfo.title || nodeInfo.node_name || `节点 ${index + 1}`,
+                        nodeTitle: nodeInfo.title || nodeInfo.node_name,
+                        nodeType: nodeInfo.node_type || 'unknown',
+                        status: 'waiting',
+                        startTime: undefined
+                      });
+                    });
+
+                    // 设置工作流状态并清理预备节点
+                    setWorkflowState(prev => ({
+                      ...prev,
+                      isWorkflow: true,
+                      totalNodes: parsed.data.nodes.length,
+                      nodes: prev.nodes.filter(node => node.nodeId !== 'preparing') // 清理预备节点
+                    }));
+                  }
+
+                  // 处理工作流节点事件 - 在第二个处理路径中也需要
+                  if (parsed.event === 'node_started' && parsed.data?.node_id) {
+                    console.log('[Chat Debug] Workflow node started (path 2):', parsed.data.node_id, parsed.data.title);
                     updateWorkflowProgress({
-                      nodeId: data.data.node_id,
-                      nodeName: data.data.title || data.data.node_id,
-                      nodeTitle: data.data.title,
-                      nodeType: data.data.node_type,
+                      nodeId: parsed.data.node_id,
+                      nodeName: parsed.data.title || parsed.data.node_id,
+                      nodeTitle: parsed.data.title,
+                      nodeType: parsed.data.node_type,
                       status: 'running',
                       startTime: new Date()
                     });
-                  }
-                  break;
-
-                case 'node_finished':
-                  // 工作流节点完成
-                  console.log('[Workflow] ✅ 节点完成:', data.data?.node_id);
-                  if (data.data?.node_id) {
+                    
+                    // 🆕 如果这是第一个节点且还没有设置工作流状态，自动设置并清理预备节点 (SSE path)
+                    setWorkflowState(prev => {
+                      if (!prev.isWorkflow) {
+                        console.log('[Workflow] 🔄 自动启用工作流模式（检测到节点开始）(SSE path)');
+                        return {
+                          ...prev,
+                          isWorkflow: true,
+                          nodes: prev.nodes.filter(node => node.nodeId !== 'preparing') // 清理预备节点
+                        };
+                      } else {
+                        // 如果已经是工作流模式，也清理预备节点
+                        return {
+                          ...prev,
+                          nodes: prev.nodes.filter(node => node.nodeId !== 'preparing')
+                        };
+                      }
+                    });
+                  } else if (parsed.event === 'node_finished' && parsed.data?.node_id) {
+                    console.log('[Chat Debug] Workflow node finished (path 2):', parsed.data.node_id, parsed.data.status);
                     updateWorkflowProgress({
-                      nodeId: data.data.node_id,
-                      status: 'completed',
+                      nodeId: parsed.data.node_id,
+                      nodeName: parsed.data.title || parsed.data.node_id,
+                      nodeTitle: parsed.data.title,
+                      nodeType: parsed.data.node_type,
+                      status: parsed.data.status === 'succeeded' ? 'completed' : 'failed',
                       endTime: new Date()
                     });
+                  } else if (parsed.event === 'node_failed' && parsed.data?.node_id) {
+                    console.log('[Chat Debug] Node failed (path 2):', parsed.data.node_id, parsed.data.error);
+                    updateWorkflowProgress({
+                      nodeId: parsed.data.node_id,
+                      status: 'failed',
+                      endTime: new Date(),
+                      error: parsed.data.error || '节点执行失败'
+                    });
+                  }
 
-                    // 🔍 尝试提取模型信息
-                    const extractedModel = extractModelFromResponse(data, 'node_finished');
-                    if (extractedModel) {
-                      finalUsageData = {
-                        ...finalUsageData,
-                        model: extractedModel,
-                        model_provider: data.data?.process_data?.model_provider || 'unknown'
-                      };
+                  // 🔥 最高优先级：处理后端发送的余额更新信息
+                  if (parsed.event === 'balance_updated') {
+                    console.log('🔥 [Frontend-Streaming] Received balance_updated from backend:', parsed.data);
+                    console.log('🔍 [Frontend-Debug] balance_updated event details:', {
+                      hasData: !!parsed.data,
+                      newBalance: parsed.data?.newBalance,
+                      pointsDeducted: parsed.data?.pointsDeducted,
+                      tokens: parsed.data?.tokens,
+                      cost: parsed.data?.cost,
+                      timestamp: new Date().toISOString()
+                    });
+                    
+                    if (parsed.data.newBalance !== null && parsed.data.newBalance !== undefined) {
+                      // 直接更新用户余额（跳过前端token处理）
+                      console.log('✅ [Frontend] Updating balance from backend response:', parsed.data.newBalance);
+                      
+                      // 🔧 关键修复：直接更新authService中的用户余额和localStorage
+                      const currentUser = authService.getCurrentUserSync();
+                      if (currentUser) {
+                        currentUser.balance = parsed.data.newBalance;
+                        console.log('✅ [Frontend-Stream] Updated authService balance:', parsed.data.newBalance);
+                        
+                        // 🔧 安全的localStorage更新 - 只更新余额，不影响其他状态
+                        try {
+                          const existingUserData = localStorage.getItem('currentUser');
+                          if (existingUserData) {
+                            const userData = JSON.parse(existingUserData);
+                            userData.balance = parsed.data.newBalance;
+                            localStorage.setItem('currentUser', JSON.stringify(userData));
+                            console.log('✅ [Frontend-Stream] Updated localStorage balance:', parsed.data.newBalance);
+                          }
+                        } catch (storageError) {
+                          console.warn('⚠️ Failed to update localStorage:', storageError);
+                        }
+                      }
+                      
+                      // 🔧 确保事件处理稳定性：延迟发射balance-updated事件
+                      setTimeout(() => {
+                        window.dispatchEvent(new CustomEvent('balance-updated', {
+                          detail: { 
+                            balance: parsed.data.newBalance,
+                            pointsDeducted: parsed.data.pointsDeducted,
+                            tokens: parsed.data.tokens,
+                            cost: parsed.data.cost
+                          }
+                        }));
+                        console.log('🎯 [Event] balance-updated event dispatched for streaming mode');
+                      }, 50);
+                      
+                      // 🔧 显示稳定的成功提示
+                      console.log('🎯 [Toast] Displaying streaming billing success notification');
+                      console.log('🎯 [Toast-Debug] About to show toast with data:', {
+                        tokens: parsed.data.tokens,
+                        pointsDeducted: parsed.data.pointsDeducted,
+                        newBalance: parsed.data.newBalance,
+                        toastFunction: typeof toast,
+                        timestamp: new Date().toISOString()
+                      });
+                      
+                      try {
+                        toast.success(
+                          `✅ 消费 ${parsed.data.tokens} tokens (${parsed.data.pointsDeducted} 积分)`,
+                          {
+                            description: `余额: ${parsed.data.newBalance} 积分`,
+                            duration: 3000
+                          }
+                        );
+                        console.log('✅ [Toast] Toast notification sent successfully');
+                      } catch (toastError) {
+                        console.error('❌ [Toast] Failed to display toast notification:', toastError);
+                      }
+                      
+                      // 标记token使用已处理，避免重复处理
+                      tokenUsageProcessed = true;
+                      
+                      console.log('🎯 [Frontend] Backend billing handled - skipping frontend token processing');
                     }
                   }
-                  break;
-
-                case 'error':
-                  // 错误处理
-                  console.error('[Stream] ❌ 收到错误:', data);
-                  streamError = data.message || '处理过程中发生错误';
-                  break;
-
-                case 'message_end':
-                case 'workflow_finished':
-                  // 流结束事件
-                  console.log('[Stream] 🏁 流结束事件:', data.event);
-                  
-                  // 处理最终的usage数据
-                  if (data.metadata?.usage) {
-                    finalUsageData = {
-                      ...finalUsageData,
-                      ...data.metadata.usage
-                    };
+                  // 🎯 次高优先级：处理结合响应头和响应体的增强token使用信息
+                  else if (parsed.event === 'enhanced_token_usage') {
+                    console.log('[Chat Debug] 🚨 收到增强的token使用信息 (响应头+响应体):', parsed.data);
+                    
+                    if (parsed.data.usage && !tokenUsageProcessed) {
+                      console.log('[Token] ✅ Processing enhanced token usage (headers + body combined):', parsed.data.usage);
+                      tokenUsageProcessed = true; // 标记已处理，避免重复计费
+                      
+                      try {
+                        // 使用结合响应头准确token数量和响应体价格信息的数据进行计费
+                        processTokenUsage(
+                          parsed.data.usage,
+                          parsed.conversation_id,
+                          parsed.message_id || `enhanced_${Date.now()}`,
+                          parsed.data.usage.model || extractModelFromResponse(parsed, 'enhanced_combined') || 'dify-chatflow'
+                        ).then(result => {
+                          if (result.success) {
+                            console.log('[Token] ✅ Successfully processed enhanced token usage:', result.newBalance);
+                          } else {
+                            console.warn('[Token] ❌ Failed to process enhanced token usage:', result.error);
+                          }
+                        }).catch(error => {
+                          console.error('[Token] ❌ Error processing enhanced token usage:', error);
+                        });
+                      } catch (tokenError) {
+                        console.error('[Token] ❌ Error preparing enhanced token usage:', tokenError);
+                      }
+                    } else {
+                      console.log('[Token] ℹ️ Enhanced token usage already processed or no usage data available');
+                    }
                   }
-                  break;
+                  // 🎯 备用方案：从服务器响应头提取的token使用信息（仅token统计）
+                  else if (parsed.event === 'token_usage_extracted') {
+                    console.log('[Chat Debug] 🚨 收到从服务器响应头提取的token使用信息:', parsed.data);
+                    
+                    if (parsed.data.usage && !tokenUsageProcessed) {
+                      console.log('[Token] ✅ Processing server-extracted token usage (from Dify response headers):', parsed.data.usage);
+                      tokenUsageProcessed = true; // 标记已处理，避免重复计费
+                      
+                      try {
+                        // 使用从响应头提取的真实token数据进行计费
+                        processTokenUsage(
+                          parsed.data.usage,
+                          parsed.conversation_id,
+                          parsed.message_id || `server_extracted_${Date.now()}`,
+                          extractModelFromResponse(parsed, 'server_headers') || 'dify-chatflow'
+                        ).then(result => {
+                          if (result.success) {
+                            console.log('[Token] ✅ Successfully processed server-extracted token usage:', result.newBalance);
+                          } else {
+                            console.warn('[Token] ❌ Failed to process server-extracted token usage:', result.error);
+                          }
+                        }).catch(error => {
+                          console.error('[Token] ❌ Error processing server-extracted token usage:', error);
+                        });
+                      } catch (tokenError) {
+                        console.error('[Token] ❌ Error preparing server-extracted token usage:', tokenError);
+                      }
+                    } else {
+                      console.log('[Token] ℹ️ Server-extracted token usage already processed or no usage data available');
+                    }
+                  }
+                  // 🔧 修复：正确解析和累积消息内容 - 处理DIFY流格式
+                  else if (parsed.event === 'message' && parsed.answer) {
+                    console.log('[Chat Debug] Accumulating message answer:', parsed.answer.length, 'chars');
+                    finalResponse += parsed.answer;
+                  } else if (parsed.event === 'message_end') {
+                    // message_end事件表示消息完成，检查是否有完整答案
+                    if (parsed.answer) {
+                      console.log('[Chat Debug] Accumulating message_end answer:', parsed.answer.length, 'chars');
+                      finalResponse = parsed.answer; // 使用完整答案替换累积内容
+                    }
+                    // 标记消息结束
+                    messageEndReceived = true;
+                    console.log('[Chat Debug] Message end received, total content length:', finalResponse.length);
+                    
+                    // 💰 处理message_end事件中的token使用和积分扣减
+                    if (parsed.metadata && parsed.metadata.usage && !tokenUsageProcessed) {
+                      console.log('[Token] ✅ Processing message_end token usage (with real Dify pricing):', parsed.metadata.usage);
+                      
+                      // 🔍 详细调试：检查Dify usage数据的完整结构
+                      console.log('[DEBUG MESSAGE_END] 🚨 完整的message_end事件数据结构分析:', {
+                        event_type: parsed.event,
+                        has_metadata: !!parsed.metadata,
+                        has_usage: !!parsed.metadata?.usage,
+                        usage_keys: Object.keys(parsed.metadata?.usage || {}),
+                        usage_complete_object: JSON.stringify(parsed.metadata?.usage, null, 2),
+                        
+                        // 检查价格字段的所有可能命名方式
+                        price_fields_check: {
+                          'usage.prompt_price': parsed.metadata?.usage?.prompt_price,
+                          'usage.completion_price': parsed.metadata?.usage?.completion_price,
+                          'usage.total_price': parsed.metadata?.usage?.total_price,
+                          'usage.price': parsed.metadata?.usage?.price,
+                          'usage.cost': parsed.metadata?.usage?.cost,
+                          'usage.prompt_cost': parsed.metadata?.usage?.prompt_cost,
+                          'usage.completion_cost': parsed.metadata?.usage?.completion_cost,
+                          'usage.total_cost': parsed.metadata?.usage?.total_cost,
+                          'usage.input_price': parsed.metadata?.usage?.input_price,
+                          'usage.output_price': parsed.metadata?.usage?.output_price,
+                          'usage.pricing': parsed.metadata?.usage?.pricing,
+                          'usage.price_breakdown': parsed.metadata?.usage?.price_breakdown
+                        },
+                        
+                        // 检查其他可能的位置
+                        other_locations: {
+                          'metadata.price': parsed.metadata?.price,
+                          'metadata.cost': parsed.metadata?.cost,
+                          'metadata.pricing': parsed.metadata?.pricing,
+                          'parsed.price': parsed.price,
+                          'parsed.cost': parsed.cost,
+                          'parsed.pricing': parsed.pricing,
+                          'parsed.data.price': parsed.data?.price,
+                          'parsed.data.cost': parsed.data?.cost,
+                          'parsed.data.usage': parsed.data?.usage
+                        },
+                        
+                        // 检查currency字段
+                        currency_info: {
+                          'usage.currency': parsed.metadata?.usage?.currency,
+                          'metadata.currency': parsed.metadata?.currency,
+                          'parsed.currency': parsed.currency
+                        },
+                        
+                        // 完整的事件数据（为了发现新字段）
+                        full_parsed_keys: Object.keys(parsed),
+                        full_metadata_keys: Object.keys(parsed.metadata || {}),
+                        timestamp: new Date().toISOString()
+                      });
+                      
+                      tokenUsageProcessed = true; // 标记已处理，避免重复计费
+                      
+                      // 🔍 详细记录所有可能包含模型信息的字段
+                      console.log('[Model Extraction] 完整metadata分析:', {
+                        full_parsed_data: parsed,
+                        metadata_keys: Object.keys(parsed.metadata || {}),
+                        usage_keys: Object.keys(parsed.metadata.usage || {}),
+                        metadata_complete: parsed.metadata,
+                        possible_model_fields: {
+                          'metadata.usage.model': parsed.metadata.usage?.model,
+                          'metadata.model': parsed.metadata.model,
+                          'metadata.llm_model': parsed.metadata.llm_model,
+                          'metadata.retriever_resource': parsed.metadata.retriever_resource,
+                          'parsed.model': parsed.model,
+                          'parsed.data': parsed.data,
+                          'parsed.task_id': parsed.task_id,
+                          'parsed.workflow_run_id': parsed.workflow_run_id
+                        }
+                      });
+                      try {
+                        // 异步处理token使用，不阻塞UI
+                        processTokenUsage(
+                          parsed.metadata.usage,
+                          parsed.conversation_id,
+                          parsed.id || parsed.message_id,
+                          // 🔍 使用专用提取函数获取模型名称
+                          extractModelFromResponse(parsed, 'message_end') || 'dify-chatflow'
+                        ).then(result => {
+                          if (result.success) {
+                            console.log('[Token] Successfully processed message_end token usage:', result.newBalance);
+                          } else {
+                            console.warn('[Token] Failed to process message_end token usage:', result.error);
+                          }
+                        }).catch(error => {
+                          console.error('[Token] Error processing message_end token usage:', error);
+                        });
+                      } catch (tokenError) {
+                        console.error('[Token] Error preparing message_end token usage:', tokenError);
+                      }
+                    } else {
+                      // 🔍 调试：记录为什么message_end事件没有被处理
+                      console.log('[DEBUG MESSAGE_END] ❌ message_end事件未处理原因分析:', {
+                        event_type: parsed.event,
+                        has_parsed: !!parsed,
+                        has_metadata: !!parsed.metadata,
+                        has_usage: !!parsed.metadata?.usage,
+                        token_usage_already_processed: tokenUsageProcessed,
+                        metadata_structure: parsed.metadata ? Object.keys(parsed.metadata) : 'no metadata',
+                        full_event_data: JSON.stringify(parsed, null, 2)
+                      });
+                    }
+                  } else if (parsed.event === 'workflow_finished') {
+                    // 🎯 关键修复：处理ChatFlow的workflow_finished事件
+                    if (parsed.data && parsed.data.outputs && parsed.data.outputs.answer) {
+                      console.log('[Chat Debug] Workflow finished with answer:', parsed.data.outputs.answer.length, 'chars');
+                      finalResponse = parsed.data.outputs.answer; // ChatFlow的答案在data.outputs.answer中
+                      messageEndReceived = true; // 标记消息完成
+                      
+                      // 🎯 修复：如果workflow_finished包含usage数据，立即处理token计费
+                      // 这确保最后节点的积分扣除不会被遗漏
+                      if (parsed.data && parsed.data.usage && !tokenUsageProcessed) {
+                        console.log('[Token] ✅ Processing workflow_finished token usage (final node billing):', parsed.data.usage);
+                        
+                        // 🔍 详细调试：检查workflow_finished中的usage数据
+                        console.log('[DEBUG WORKFLOW_FINISHED] 🚨 workflow_finished事件数据结构分析:', {
+                          event_type: parsed.event,
+                          has_data: !!parsed.data,
+                          has_usage: !!parsed.data?.usage,
+                          usage_keys: Object.keys(parsed.data?.usage || {}),
+                          usage_complete_object: JSON.stringify(parsed.data?.usage, null, 2),
+                          full_event_data: JSON.stringify(parsed, null, 2)
+                        });
+                        
+                        try {
+                          tokenUsageProcessed = true; // 标记为已处理，避免重复计费
+                          
+                          processTokenUsage(
+                            parsed.data.usage,
+                            parsed.conversation_id,
+                            parsed.id || parsed.message_id,
+                            extractModelFromResponse(parsed, 'workflow_finished') || 'dify-chatflow-final'
+                          ).then(result => {
+                            if (result.success) {
+                              console.log('[Token] ✅ Successfully processed workflow_finished token usage:', result.newBalance);
+                            } else {
+                              console.warn('[Token] ❌ Failed to process workflow_finished token usage:', result.error);
+                            }
+                          }).catch(error => {
+                            console.error('[Token] ❌ Error processing workflow_finished token usage:', error);
+                          });
+                        } catch (tokenError) {
+                          console.error('[Token] ❌ Error preparing workflow_finished token usage:', tokenError);
+                        }
+                      } else {
+                        // 🔍 调试：记录为什么workflow_finished事件没有处理token计费
+                        console.log('[DEBUG WORKFLOW_FINISHED] ❌ workflow_finished未处理token计费原因:', {
+                          event_type: parsed.event,
+                          has_data: !!parsed.data,
+                          has_usage: !!parsed.data?.usage,
+                          token_usage_already_processed: tokenUsageProcessed,
+                          data_structure: parsed.data ? Object.keys(parsed.data) : 'no data',
+                          full_event_data: JSON.stringify(parsed, null, 2)
+                        });
+                        
+                        // 如果没有usage数据，等待可能的message_end事件
+                        console.log('[Token] ℹ️ Workflow finished without usage data - waiting for potential message_end with pricing');
+                      }
+                    }
+                  } else if (parsed.answer && !parsed.event) {
+                    // 兼容性处理：如果没有event字段但有answer字段
+                    console.log('[Chat Debug] Accumulating direct answer:', parsed.answer.length, 'chars');  
+                    finalResponse += parsed.answer;
+                  }
 
-                default:
-                  console.log('[Stream] 📋 未处理的事件类型:', data.event, data);
+                } catch (parseError) {
+                  console.warn('[Chat Debug] 解析流数据失败:', {
+                    data: data.substring(0, 200) + (data.length > 200 ? '...' : ''),
+                    error: parseError,
+                    line: line.substring(0, 100) + (line.length > 100 ? '...' : '')
+                  });
+                }
               }
-
-            } catch (parseError) {
-              console.warn('[Stream] ⚠️ 解析JSON失败:', parseError, 'Line:', line);
-              // 继续处理下一行，不中断流
             }
           }
         }
-      }
-
-      // 流处理完成后的清理工作
-      console.log('[Stream] 📋 流处理完成，最终状态:', {
-        assistantContentLength: assistantContent.length,
-        detectedConversationId,
-        streamError,
-        finalUsageData
-      });
-
-      // 如果有错误，抛出异常
-      if (streamError) {
-        throw new Error(streamError);
-      }
-
-      // 处理token使用情况
-      if (finalUsageData && processTokenUsage) {
-        try {
-          await processTokenUsage(finalUsageData);
-          console.log('[Token] ✅ Token使用处理完成');
-        } catch (tokenError) {
-          console.warn('[Token] ⚠️ Token处理失败:', tokenError);
+        
+        // 🚨 关键修复：检查是否应该退出循环
+        if (messageEndReceived && finalResponse.trim()) {
+          console.log('[Chat Debug] ✅ Workflow completed successfully, breaking loop');
+          console.log('[Chat Debug] Final response length:', finalResponse.length);
+          break;
         }
       }
 
-      // 确保会话ID正确保存
-      if (detectedConversationId && detectedConversationId !== conversationId) {
-        setConversationId(detectedConversationId);
-        if (typeof window !== 'undefined') {
-          localStorage.setItem('dify_conversation_id', detectedConversationId);
-          localStorage.setItem('dify_session_timestamp', Date.now().toString());
-          console.log('[Stream] 💾 最终conversation_id已保存:', detectedConversationId);
+      // 如果达到最大迭代次数
+      if (iterationCount >= MAX_ITERATIONS) {
+        console.warn('[Chat Debug] Reached maximum iterations, breaking loop');
+        if (finalResponse.trim()) {
+          console.log('[Chat Debug] Using accumulated response despite reaching max iterations');
+        } else {
+          throw new Error('流处理达到最大迭代次数限制，可能存在无限循环');
         }
       }
 
-    } catch (streamError) {
-      console.error('[Stream] ❌ 流处理错误:', streamError);
-      
-      // 更新UI显示错误
-      const errorMessage = streamError instanceof Error ? streamError.message : '流处理失败';
-      setMessages(prev => {
-        const errorMsg: Message = {
-          id: generateUUID(),
-          content: `错误: ${errorMessage}`,
+      // 清理超时
+      clearTimeout(streamTimeoutId);
+
+      // 如果循环正常结束但没有收到 [DONE] 信号，处理已收集的数据
+      if (finalResponse.trim()) {
+        console.log('[Chat Debug] Stream ended without [DONE], using accumulated response');
+        const assistantMessage: Message = {
+          id: `assistant_${Date.now()}`,
+          content: finalResponse.trim(),
           role: 'assistant',
-          timestamp: new Date()
+          timestamp: new Date(),
         };
-        return [...prev, errorMsg];
-      });
+        setMessages(prev => [...prev, assistantMessage]);
+        console.log('[Chat Debug] Added assistant message from incomplete stream');
+        
+        // 🔧 REMOVED: 重复的自动确认逻辑已移除，避免重复触发
+        
+        // 保存会话ID到localStorage
+        if (detectedConversationId) {
+          localStorage.setItem('dify_conversation_id', detectedConversationId);
+          console.log('[Chat Debug] Saved conversation ID to localStorage:', detectedConversationId);
+        }
+      } else {
+        // 检查是否至少收到了message_end事件
+        if (messageEndReceived) {
+          console.log('[Chat Debug] Message end received but no content accumulated, this might be a workflow response');
+          // 对于工作流，即使没有最终文本回答也可能是正常的
+          const assistantMessage: Message = {
+            id: `assistant_${Date.now()}`,
+            content: '工作流执行完成',
+            role: 'assistant',
+            timestamp: new Date(),
+          };
+          setMessages(prev => [...prev, assistantMessage]);
+        } else {
+          console.warn('[Chat Debug] Stream ended without content and no message_end event, triggering fallback');
+          throw new Error('流式响应处理完成但未获取到内容');
+        }
+      }
 
-      throw streamError;
     } finally {
-      reader.releaseLock();
+      try {
+        reader.releaseLock();
+        console.log('[Chat Debug] Stream reader released after', iterationCount, 'iterations with processed data blocks:', processedDataCount);
+      } catch (releaseError) {
+        console.warn('[Chat Debug] Error releasing stream reader:', releaseError);
+      }
     }
   };
 
-  // 🔧 处理普通响应（非流式）
-  const handleRegularResponse = async (data: any, messageContent: string) => {
-    console.log('[Chat Debug] 📋 处理普通响应:', {
+  // Fix 5: Enhanced regular response handling with validation
+  const handleRegularResponse = async (data: Record<string, unknown>, messageContent: string) => {
+    console.log('[Chat Debug] Received response:', {
       hasAnswer: !!data.answer,
-      answerLength: data.answer?.length || 0,
-      conversationId_returned: data.conversation_id,
+      hasContent: !!data.content,
+      hasMessage: !!data.message,
+      hasResult: !!data.result,
+      conversationId: data.conversation_id,
       messageId: data.message_id,
-      hasMetadata: !!data.metadata,
-      timestamp: new Date().toISOString()
+      keys: Object.keys(data)
     });
 
-    // 更新conversation_id
-    if (data.conversation_id && data.conversation_id !== conversationId) {
-      console.log('[Chat Debug] 🆔 更新conversation_id从普通响应:', data.conversation_id);
+    // Fix 5: Add Response Validation
+    if (!data || (typeof data !== 'object')) {
+      throw new Error('服务器返回了无效的响应格式');
+    }
+
+    // Validate response has some content
+    if (!data.answer && !data.content && !data.message && !data.result) {
+      console.error('[Chat Debug] Empty response received:', data);
+      throw new Error('服务器返回了空的响应内容');
+    }
+
+    // Fix 5: Update conversation ID if provided and different
+    if (data.conversation_id && typeof data.conversation_id === 'string' && data.conversation_id !== conversationId) {
+      console.log('[Chat Debug] Updated conversation ID from', conversationId, 'to', data.conversation_id);
       setConversationId(data.conversation_id);
       
+      // 🔧 CRITICAL FIX: Store the Dify conversation ID for future requests
       if (typeof window !== 'undefined') {
         localStorage.setItem('dify_conversation_id', data.conversation_id);
-        localStorage.setItem('dify_session_timestamp', Date.now().toString());
-        console.log('[Chat Debug] 💾 Conversation ID已保存:', data.conversation_id);
+        console.log('[Chat Debug] Stored conversation ID in localStorage:', data.conversation_id);
       }
     }
 
-    // 添加用户消息
-    const userMessage: Message = {
-      id: generateUUID(),
-      content: messageContent,
-      role: 'user',
-      timestamp: new Date()
-    };
+    // Fix 5: Better content extraction with multiple fallbacks
+    const responseContent = (
+      (typeof data.answer === 'string' ? data.answer : '') ||
+      (typeof data.content === 'string' ? data.content : '') ||
+      (typeof data.message === 'string' ? data.message : '') ||
+      (typeof data.result === 'string' ? data.result : '') ||
+      '抱歉，我无法处理您的请求。'
+    );
 
-    // 添加助手响应
+    console.log('[Chat Debug] Extracted response content:', {
+      length: responseContent.length,
+      preview: responseContent.substring(0, 100) + (responseContent.length > 100 ? '...' : '')
+    });
+
+    // 添加助手回复
     const assistantMessage: Message = {
-      id: generateUUID(),
-      content: data.answer || '抱歉，没有收到有效回复',
+      id: `assistant_${Date.now()}`,
+      content: responseContent,
       role: 'assistant',
       timestamp: new Date(),
-      metadata: {
-        messageId: data.message_id,
-        conversationId: data.conversation_id
-      }
+      metadata: data.metadata,
     };
 
-    // 更新消息列表
-    setMessages(prev => [...prev, userMessage, assistantMessage]);
-
-    // 处理token使用情况
-    if (data.metadata?.usage && processTokenUsage) {
-      try {
-        // 🔍 尝试从普通响应中提取模型信息
-        const extractedModel = extractModelFromResponse(data, 'regular_response');
-        const usageData = {
-          ...data.metadata.usage,
-          model: extractedModel || data.metadata.usage.model || 'unknown'
-        };
+    setMessages(prev => [...prev, assistantMessage]);
+    console.log('[Chat Debug] Added assistant message from regular response');
+    
+    // 🔥 最高优先级：处理后端发送的余额更新信息（blocking模式）
+    if (data.billing_info && data.billing_info.newBalance !== null && data.billing_info.newBalance !== undefined) {
+      console.log('🔥 [Frontend-Blocking] Received balance update from backend:', data.billing_info);
+      
+      // 直接更新用户余额
+      console.log('✅ [Frontend-Blocking] Updating balance from backend response:', data.billing_info.newBalance);
+      
+      // 🔧 关键修复：直接更新authService中的用户余额和localStorage
+      const currentUser = authService.getCurrentUserSync();
+      if (currentUser) {
+        currentUser.balance = data.billing_info.newBalance;
+        console.log('✅ [Frontend-Blocking] Updated authService balance:', data.billing_info.newBalance);
         
-        await processTokenUsage(usageData);
-        console.log('[Token] ✅ Token使用处理完成（普通响应）');
+        // 同步更新localStorage - 安全方式，避免污染conversation_id状态
+        try {
+          const existingUserData = localStorage.getItem('currentUser');
+          if (existingUserData) {
+            const userData = JSON.parse(existingUserData);
+            userData.balance = data.billing_info.newBalance;
+            localStorage.setItem('currentUser', JSON.stringify(userData));
+            console.log('✅ [Frontend-Blocking] Safely updated localStorage balance:', data.billing_info.newBalance);
+          }
+        } catch (storageError) {
+          console.warn('⚠️ Failed to update localStorage:', storageError);
+        }
+      }
+      
+      // 🔧 确保事件处理稳定性：延迟发射balance-updated事件
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('balance-updated', {
+          detail: { 
+            balance: data.billing_info.newBalance,
+            pointsDeducted: data.billing_info.pointsDeducted,
+            tokens: data.billing_info.tokens,
+            cost: data.billing_info.cost
+          }
+        }));
+        console.log('🎯 [Event] balance-updated event dispatched for blocking mode');
+      }, 50);
+      
+      // 🔧 显示稳定的成功提示
+      console.log('🎯 [Toast] Displaying billing success notification');
+      console.log('🎯 [Toast-Debug-Blocking] About to show blocking toast with data:', {
+        tokens: data.billing_info.tokens,
+        pointsDeducted: data.billing_info.pointsDeducted,
+        newBalance: data.billing_info.newBalance,
+        toastFunction: typeof toast,
+        timestamp: new Date().toISOString()
+      });
+      
+      try {
+        toast.success(
+          `✅ 消费 ${data.billing_info.tokens} tokens (${data.billing_info.pointsDeducted} 积分)`,
+          {
+            description: `余额: ${data.billing_info.newBalance} 积分`,
+            duration: 3000
+          }
+        );
+        console.log('✅ [Toast-Blocking] Toast notification sent successfully');
+      } catch (toastError) {
+        console.error('❌ [Toast-Blocking] Failed to display toast notification:', toastError);
+      }
+      
+      console.log('🎯 [Frontend-Blocking] Backend billing handled - skipping frontend token processing');
+      
+    } else {
+      // ⚠️ 后端没有返回billing_info，可能是billing处理失败
+      console.warn('⚠️ [Frontend-Blocking] No billing_info received from backend - this might indicate a billing processing issue');
+      
+      // 🔧 备用方案：尝试刷新前端余额显示
+      try {
+        const currentUser = authService.getCurrentUserSync();
+        if (currentUser) {
+          console.log('🔄 [Frontend-Blocking] Attempting to refresh balance as fallback');
+          // 发射余额刷新事件，让组件重新获取最新余额
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('balance-refresh-needed', {}));
+          }, 100);
+        }
+      } catch (error) {
+        console.warn('⚠️ [Frontend-Blocking] Fallback balance refresh failed:', error);
+      }
+      
+      // 💰 回退：处理blocking API的token使用（如果后端没有发送billing_info）
+      console.log('[Token Debug] No backend billing_info found, checking for usage data in blocking API response:', {
+        hasBillingInfo: !!data.billing_info,
+        hasMetadata: !!data.metadata,
+        hasUsage: !!data.metadata?.usage,
+        metadataKeys: data.metadata ? Object.keys(data.metadata) : [],
+        usageKeys: data.metadata?.usage ? Object.keys(data.metadata.usage) : [],
+        fullUsageData: data.metadata?.usage,
+        responseKeys: Object.keys(data)
+      });
+
+      if (data.metadata?.usage) {
+      console.log('[Token] ✅ Processing blocking API token usage:', data.metadata.usage);
+      try {
+        // 异步处理token使用，不阻塞UI
+        processTokenUsage(
+          data.metadata.usage,
+          data.conversation_id as string,
+          data.message_id as string,
+          // 🔍 使用专用提取函数获取模型名称
+          extractModelFromResponse(data, 'blocking_api') || 'dify-blocking'
+        ).then(result => {
+          if (result.success) {
+            console.log('[Token] ✅ Successfully processed blocking API token usage:', result.newBalance);
+          } else {
+            console.warn('[Token] ❌ Failed to process blocking API token usage:', result.error);
+          }
+        }).catch(error => {
+          console.error('[Token] ❌ Error processing blocking API token usage:', error);
+        });
       } catch (tokenError) {
-        console.warn('[Token] ⚠️ Token处理失败（普通响应）:', tokenError);
+        console.error('[Token] ❌ Error preparing blocking API token usage:', tokenError);
+      }
+      } else {
+        console.warn('[Token] ⚠️ No usage data found in blocking API response - credits will not be deducted!');
       }
     }
-
-    console.log('[Chat Debug] ✅ 普通响应处理完成');
   };
 
-  // 🔧 工作流按钮点击处理
-  const handleWorkflowButtonClick = async (buttonMessage: string) => {
-    console.log('[Workflow] 🔘 工作流按钮点击:', buttonMessage);
-    
-    if (isLoading) {
-      console.log('[Workflow] ⚠️ 正在加载中，忽略按钮点击');
-      return;
-    }
-    
+  // 主要的表单提交处理
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!input.trim() || isLoading || !isUserIdReady) return;
+
+    const userMessage: Message = {
+      id: `user_${Date.now()}`,
+      content: input.trim(),
+      role: 'user',
+      timestamp: new Date(),
+    };
+
+    setMessages(prev => [...prev, userMessage]);
+    setInput('');
     setIsLoading(true);
     setError(null);
+    setRetryCount(0);
     
+    // 🔥 记录真实的用户活动时间戳（不是"你好"这种测试消息）
+    if (input.length > 2 && !['你好', 'hello', 'hi', 'test'].includes(input.toLowerCase().trim())) {
+      localStorage.setItem('dify_last_real_activity', Date.now().toString());
+      console.log('[Chat Debug] 记录真实用户活动:', input.substring(0, 20));
+    }
+
     try {
-      await sendMessageWithRetry(buttonMessage);
-      console.log('[Workflow] ✅ 工作流按钮消息发送成功');
+      await sendMessageWithRetry(userMessage.content);
     } catch (error) {
-      console.error('[Workflow] ❌ 工作流按钮消息发送失败:', error);
-      const errorMessage = error instanceof Error ? error.message : '发送消息失败';
-      setError(errorMessage);
-      toast.error(errorMessage);
+      console.error('[Chat] Final Error:', error);
+      setError(error instanceof Error ? error.message : 'An error occurred');
+      
+      // 添加错误消息
+      const errorMessage: Message = {
+        id: `error_${Date.now()}`,
+        content: `抱歉，我遇到了一个错误：${error instanceof Error ? error.message : '未知错误'}`,
+        role: 'assistant',
+        timestamp: new Date(),
+      };
+      setMessages(prev => [...prev, errorMessage]);
     } finally {
       setIsLoading(false);
+      setWorkflowState(prev => ({ ...prev, isWorkflow: false, currentNodeId: undefined }));
+      
+      // 🔧 修复：移除自动保存，避免创建重复对话记录
+      // 对话历史由用户主动操作时保存（如点击新对话按钮）
+      
+      // 聚焦输入框
+      inputRef.current?.focus();
     }
   };
 
-  // 🔧 重新生成响应处理
-  const handleRegenerateResponse = async (messageIndex: number) => {
-    console.log('[Regenerate] 🔄 请求重新生成第', messageIndex, '条消息的响应');
+  // 重试最后一条消息
+  const handleRetry = async () => {
+    const lastUserMessage = messages.slice().reverse().find(m => m.role === 'user');
+    if (!lastUserMessage || isLoading) return;
+
+    setIsLoading(true);
+    setError(null);
+    setRetryCount(0);
+
+    try {
+      await sendMessageWithRetry(lastUserMessage.content);
+    } catch (error) {
+      console.error('[Chat] Retry Error:', error);
+      setError(error instanceof Error ? error.message : 'An error occurred');
+    } finally {
+      setIsLoading(false);
+      setWorkflowState(prev => ({ ...prev, isWorkflow: false, currentNodeId: undefined }));
+    }
+  };
+
+  // 🔧 修复：正确提取Dify工作流格式的痛点内容
+  const extractPainPointContent = (content: string, painPointNumber: number): string => {
+    try {
+      console.log('🔍 [Pain Point] Extracting pain point', painPointNumber, 'from content length:', content.length);
+      
+      // 首先尝试解析完整的JSON响应
+      const jsonMatch = content.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const responseObj = JSON.parse(jsonMatch[0]);
+        console.log('📋 [Pain Point] Parsed JSON keys:', Object.keys(responseObj));
+        
+        // 检查是否有top_3_problems数组
+        if (responseObj.top_3_problems && Array.isArray(responseObj.top_3_problems)) {
+          console.log('📝 [Pain Point] Found top_3_problems array with length:', responseObj.top_3_problems.length);
+          
+          const painPoint = responseObj.top_3_problems[painPointNumber - 1];
+          if (painPoint && painPoint.problem) {
+            // 发送痛点的problem内容给Dify，这是用户的"选择"
+            const painPointText = painPoint.problem;
+            console.log('✅ [Pain Point] Successfully extracted pain point', painPointNumber, ':', painPointText.substring(0, 150) + '...');
+            return painPointText;
+          } else {
+            console.warn('⚠️ [Pain Point] Pain point', painPointNumber, 'not found in array or missing problem field');
+          }
+        } else {
+          console.warn('⚠️ [Pain Point] No top_3_problems array found');
+        }
+        
+        // 备用：直接查找problem字段
+        if (responseObj.problem) {
+          console.log('✅ [Pain Point] Found direct problem field:', responseObj.problem.substring(0, 100));
+          return responseObj.problem;
+        }
+      } else {
+        console.warn('⚠️ [Pain Point] No JSON match found in content');
+      }
+      
+      // 回退到简单标识
+      console.warn('⚠️ [Pain Point] Using fallback for pain point', painPointNumber);
+      return `选择痛点${painPointNumber}`;
+    } catch (error) {
+      console.error('❌ [Pain Point] Failed to extract pain point content:', error);
+      console.error('Content sample:', content.substring(0, 300));
+      return `选择痛点${painPointNumber}`;
+    }
+  };
+
+  // 检测是否为LLM3阶段（revised pain point消息）
+  const isLLM3Stage = (message: Message): boolean => {
+    // LLM3阶段是痛点选择后的确认/修改消息，不是原始痛点消息
+    // 特征：通常在用户选择痛点后出现，包含确认或修改内容
     
-    if (isLoading) {
-      console.log('[Regenerate] ⚠️ 正在加载中，忽略重新生成请求');
+    // 检查是否是痛点选择后的响应
+    const messageIndex = messages.findIndex(m => m.id === message.id);
+    
+    // 🔧 更精确的痛点选择检测：只识别真正的痛点选择消息
+    const hasUserPainPointSelection = messageIndex > 0 && 
+      messages.slice(0, messageIndex).some(m => {
+        if (m.role !== 'user') return false;
+        
+        // 🚨 排除信息收集阶段的消息（这些不是痛点选择）
+        if (m.content.includes('COMPLETENESS') || 
+            m.content.includes('确认开始') || 
+            m.content.includes('开始生成痛点') ||
+            m.content.length < 10) {
+          return false;
+        }
+        
+        // 检查各种痛点选择形式
+        return (
+          // 简单标识形式
+          m.content === '痛点1' || m.content === '痛点2' || m.content === '痛点3' ||
+          m.content.includes('我选择痛点') || 
+          m.content.includes('选择痛点') ||
+          // 🔧 更严格的痛点内容检测：必须是在痛点生成后的用户选择
+          (m.content.length > 30 && // 痛点描述通常比较长
+           !m.content.includes('课') && // 排除产品描述
+           !m.content.includes('澳币') && // 排除价格信息
+           !m.content.includes('学期') && // 排除产品信息
+           (m.content.includes('产品') || m.content.includes('用户') || 
+            m.content.includes('功能') || m.content.includes('体验') ||
+            m.content.includes('问题') || m.content.includes('挑战') ||
+            m.content.includes('难以') || m.content.includes('无法') ||
+            m.content.includes('困难') || m.content.includes('不够') ||
+            m.content.includes('缺乏') || m.content.includes('不满'))
+          )
+        );
+      });
+    
+    // 🚨 关键修复：排除原始痛点生成消息（包含JSON格式的top_3_problems）
+    const isOriginalPainPointMessage = message.content.includes('top_3_problems') && 
+                                       message.content.includes('"problem":') && 
+                                       message.content.includes('"justification":');
+    
+    // 🔍 强化调试：记录所有助手消息的按钮显示逻辑
+    if (message.role === 'assistant' && message.id !== 'welcome') {
+      console.log('[按钮显示调试] 助手消息按钮逻辑分析:', {
+        messageId: message.id,
+        contentPreview: message.content.substring(0, 200),
+        messageIndex,
+        hasUserPainPointSelection,
+        isAfterPainPointSelection: hasUserPainPointSelection,
+        isOriginalPainPointMessage,
+        // 检查各种阶段特征
+        hasCompleteness4: message.content.includes('COMPLETENESS: 4'),
+        hasTop3Problems: message.content.includes('top_3_problems'),
+        hasConfirm: message.content.includes('确认'),
+        hasRevised: message.content.includes('修改'),
+        hasFinal: message.content.includes('最终'),
+        hasStrategy: message.content.includes('策略'),
+        hasProblemField: message.content.includes('"problem":'),
+        hasJustificationField: message.content.includes('"justification":'),
+        // 🚨 CRITICAL FIX: 移除递归调用，计算最终结果避免无限递归
+        finalIsLLM3StageResult: hasUserPainPointSelection && 
+                               message.role === 'assistant' &&
+                               !isOriginalPainPointMessage &&
+                               (message.content.includes('痛点') ||
+                                message.content.includes('确认') ||
+                                message.content.includes('修改') ||
+                                message.content.includes('revised') ||
+                                message.content.includes('调整'))
+      });
+    }
+    
+    // 🚨 特殊情况：如果消息明确包含revised_pain_point，直接认定为LLM3阶段
+    if (message.role === 'assistant' && 
+        (message.content.includes('revised_pain_point') || message.content.includes('"revised_pain_point"'))) {
+      console.log('🎯 [LLM3 Debug] Direct LLM3 detection: message contains revised_pain_point');
+      return true;
+    }
+    
+    // 🔧 标准LLM3检测逻辑：痛点选择后的AI响应，但排除原始痛点生成消息
+    return hasUserPainPointSelection && 
+           message.role === 'assistant' &&
+           !isOriginalPainPointMessage &&  // 关键：排除包含完整痛点JSON的原始消息
+           (message.content.includes('痛点') ||
+            message.content.includes('确认') ||
+            message.content.includes('修改') ||
+            message.content.includes('revised') ||
+            message.content.includes('调整'));
+  };
+
+  // 检测当前对话是否处于内容策略等待确认阶段
+  const isWaitingForStrategyConfirmation = (): boolean => {
+    // 检查最后几条消息中是否有内容策略报告，且没有确认，且不是最终文案阶段
+    const recentMessages = messages.slice(-5);
+    const hasStrategyReport = recentMessages.some(m => isContentStrategyStage(m));
+    const hasConfirmation = recentMessages.some(m => 
+      m.role === 'user' && m.content === '确认'
+    );
+    const hasFinalContent = recentMessages.some(m => isFinalContentStage(m));
+    
+    return hasStrategyReport && !hasConfirmation && !hasFinalContent;
+  };
+
+  // 检测是否为内容策略分析报告阶段（中间阶段）
+  const isContentStrategyStage = (message: Message): boolean => {
+    const messageIndex = messages.findIndex(m => m.id === message.id);
+    const hasBiubiuInput = messageIndex > 0 && 
+      messages.slice(0, messageIndex).some(m => 
+        m.role === 'user' && m.content === 'biubiu'
+      );
+    
+    return hasBiubiuInput && 
+           message.role === 'assistant' &&
+           (message.content.includes('策略') || 
+            message.content.includes('分析报告')) &&
+           !isFinalContentStage(message); // 排除最终文案输出
+  };
+
+  // 检测是否为最终文案输出阶段
+  const isFinalContentStage = (message: Message): boolean => {
+    const messageIndex = messages.findIndex(m => m.id === message.id);
+    const hasConfirmInput = messageIndex > 0 && 
+      messages.slice(0, messageIndex).some(m => 
+        m.role === 'user' && m.content === '确认'
+      );
+    
+    return hasConfirmInput && 
+           message.role === 'assistant' &&
+           (message.content.includes('文案') || 
+            message.content.includes('内容') ||
+            message.content.includes('营销') ||
+            message.content.includes('推广'));
+  };
+
+  // 检测是否为信息收集确认阶段（需要自动确认）
+  const isInfoCollectionConfirmationStage = (message: Message): boolean => {
+    // 检测Dify按工作流逻辑显示的确认阶段
+    const isAssistantMessage = message.role === 'assistant';
+    const hasCompleteness = message.content.includes('COMPLETENESS: 4');
+    const hasConfirmationText = message.content.includes('请确认') || 
+                               message.content.includes('已收集到全部') ||
+                               message.content.includes('开始痛点生成');
+    
+    // 🔧 关键修复：排除痛点生成消息，避免重复自动确认
+    const isPainPointMessage = message.content.includes('"problem":') && message.content.includes('"justification":');
+    
+    console.log('[State Debug] 检测信息收集确认阶段:', {
+      messageId: message.id,
+      isAssistantMessage,
+      hasCompleteness,
+      hasConfirmationText,
+      isPainPointMessage,
+      contentPreview: message.content.substring(0, 100),
+      shouldAutoConfirm: isAssistantMessage && hasCompleteness && hasConfirmationText && !isPainPointMessage
+    });
+    
+    // 修复逻辑：只在真正的信息收集确认阶段触发，排除痛点生成消息
+    return isAssistantMessage && hasCompleteness && hasConfirmationText && !isPainPointMessage;
+  };
+
+  // 🔧 添加防重复状态
+  const [autoConfirmInProgress, setAutoConfirmInProgress] = useState(false);
+  
+  // 自动继续痛点生成（绕过确认阶段）
+  const autoConfirmPainPointGeneration = async () => {
+    // 🔧 防重复检查
+    if (isLoading || autoConfirmInProgress) {
+      console.log('🤖 [Auto] Skip auto-confirm: loading or already in progress');
       return;
     }
     
-    // 找到对应的用户消息
-    let userMessageIndex = -1;
-    for (let i = messageIndex; i >= 0; i--) {
-      if (messages[i]?.role === 'user') {
-        userMessageIndex = i;
+    console.log('🤖 [Auto] 检测到确认阶段，自动继续痛点生成');
+    setAutoConfirmInProgress(true);
+    
+    // 模拟用户点击确认，使用现有的工作流按钮处理机制
+    const confirmMessage = '确认开始生成痛点';
+    
+    // 添加用户确认消息
+    const userConfirmMessage: Message = {
+      id: `user_confirm_${Date.now()}`,
+      content: confirmMessage,
+      role: 'user',
+      timestamp: new Date(),
+    };
+    setMessages(prev => [...prev, userConfirmMessage]);
+    
+    // 调用工作流按钮处理函数
+    try {
+      setIsLoading(true);
+      setError(null);
+      await handleWorkflowButtonClick(confirmMessage);
+    } catch (error) {
+      console.error('❌ [Auto] Auto confirmation failed:', error);
+      setError('自动确认失败，请手动点击确认');
+    } finally {
+      setIsLoading(false);
+      // 延迟重置状态，避免快速重复
+      setTimeout(() => {
+        setAutoConfirmInProgress(false);
+      }, 3000);
+    }
+  };
+
+  // 重新生成AI响应 - 保持Dify工作流路由的完整性
+  const handleRegenerateResponse = async (messageIndex: number) => {
+    if (isLoading || messageIndex < 0 || messageIndex >= messages.length) return;
+    
+    const targetMessage = messages[messageIndex];
+    if (targetMessage.role !== 'assistant') return;
+    
+    // 找到触发这个AI响应的用户消息
+    let triggerUserMessage = null;
+    for (let i = messageIndex - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        triggerUserMessage = messages[i];
         break;
       }
     }
     
-    if (userMessageIndex === -1) {
-      console.error('[Regenerate] ❌ 找不到对应的用户消息');
-      toast.error('无法重新生成：找不到原始消息');
-      return;
-    }
-    
-    const userMessage = messages[userMessageIndex];
-    console.log('[Regenerate] 🔍 找到用户消息:', userMessage.content.substring(0, 50) + '...');
+    if (!triggerUserMessage) return;
     
     setIsLoading(true);
     setError(null);
+    setRetryCount(0);
+    
+    console.log('[Chat Debug] 🔄 重新生成AI响应:', {
+      messageIndex,
+      triggerMessage: triggerUserMessage.content.substring(0, 50),
+      targetMessageContent: targetMessage.content.substring(0, 100),
+      currentConversationId: conversationId,
+      storedConversationId: localStorage.getItem('dify_conversation_id'),
+      isCompletenessMessage: targetMessage.content.includes('COMPLETENESS: 4')
+    });
     
     try {
-      // 🚀 关键修复：为重新生成创建全新对话
-      // Dify API不支持消息重新生成，所以我们需要在新对话中重新发送消息
-      console.log('[Regenerate] 🔥 清除当前对话状态，为重新生成准备新对话');
+      // 获取目标消息前的所有消息
+      const messagesBeforeRegenerate = messages.slice(0, messageIndex);
       
-      // 清除Dify对话状态，确保重新生成在全新的上下文中进行
-      localStorage.removeItem('dify_conversation_id');
-      localStorage.removeItem('dify_conversation_id_streaming');
-      setConversationId(null);
+      // 🔧 关键修复：只对初始痛点消息使用专用regenerate，最终文案使用标准regenerate
+      const isPainPointMessage = (targetMessage.content.includes('"problem":') || 
+                                 targetMessage.content.includes('"justification":')) &&
+                                 !isFinalContentStage(targetMessage);
       
-      // 生成全新的用户ID以确保对话变量被重置
-      const freshUserId = user?.id || `regen-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-      setUserId(freshUserId);
-      localStorage.setItem('dify_user_id', freshUserId);
-      
-      console.log('[Regenerate] 🆕 新的用户ID:', freshUserId);
-      
-      // 重置工作流状态
-      resetWorkflowState();
-      
-      // 在全新的环境中发送消息
-      await sendMessageWithRetry(userMessage.content);
-      
-      console.log('[Regenerate] ✅ 重新生成成功');
-      
-      // 📝 标记新生成的消息
-      setMessages(prev => prev.map((msg, index) => {
-        if (msg.role === 'assistant' && index === messageIndex) {
-          return { ...msg, metadata: { ...msg.metadata, isRegenerated: true } };
+      if (isPainPointMessage) {
+        console.log('[Regenerate] 🔄 痛点regenerate - 使用后端删除conversation方案');
+        
+        // 提取产品信息（从用户消息中）
+        const userMessages = messagesBeforeRegenerate.filter(m => m.role === 'user');
+        const productInfo = userMessages.map(m => m.content).join('. ');
+        
+        // 添加regenerating标记
+        const regeneratingMessage: Message = {
+          id: `regenerating_${Date.now()}`,
+          content: `🔄 **正在重新生成痛点分析...**`,
+          role: 'system',
+          timestamp: new Date(),
+        };
+        
+        // 移除原痛点消息，添加regenerating消息
+        setMessages([...messagesBeforeRegenerate, regeneratingMessage]);
+        
+        // 调用专用的痛点regenerate endpoint
+        const response = await fetch(`/api/dify/${conversationId}/regenerate-painpoints`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            productInfo,
+            userId: userId || localStorage.getItem('dify_user_id'),
+          }),
+        });
+        
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
         }
-        return msg;
-      }));
-      
-    } catch (error) {
-      console.error('[Regenerate] ❌ 重新生成失败:', error);
-      const errorMessage = error instanceof Error ? error.message : '重新生成失败';
-      setError(errorMessage);
-      toast.error(errorMessage);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  // 🔧 提取痛点内容
-  const extractPainPointContent = (content: string, painPointNumber: number): string => {
-    try {
-      // 正则匹配痛点内容
-      const painPointRegex = new RegExp(`"${painPointNumber}"\\s*:\\s*\\{[^}]+\\}`, 'g');
-      const matches = content.match(painPointRegex);
-      
-      if (matches && matches[0]) {
-        const painPointBlock = matches[0];
-        // 提取problem字段的内容
-        const problemMatch = painPointBlock.match(/"problem"\s*:\s*"([^"]+)"/); 
-        if (problemMatch) {
-          const problemText = problemMatch[1];
-          console.log(`[PainPoint] 提取痛点${painPointNumber}:`, problemText);
-          return problemText;
+        
+        // 移除regenerating消息，准备接收新痛点
+        setMessages(messagesBeforeRegenerate);
+        
+        // 处理流式响应
+        const reader = response.body?.getReader();
+        if (!reader) {
+          throw new Error('Failed to get response reader');
         }
+        
+        let buffer = '';
+        let assistantMessage: Message | null = null;
+        let newDifyConversationId: string | null = null;
+        
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          
+          const chunk = new TextDecoder().decode(value);
+          buffer += chunk;
+          
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          
+          for (const line of lines) {
+            if (line.startsWith('data: ')) {
+              try {
+                const jsonStr = line.substring(6);
+                if (jsonStr === '[DONE]') continue;
+                
+                const data = JSON.parse(jsonStr);
+                
+                // 🔧 智能conversation ID管理：存储新conversation用于regenerated痛点路由
+                if (data.conversation_id && !newDifyConversationId) {
+                  newDifyConversationId = data.conversation_id;
+                  console.log('🔄 [SMART ROUTING] Detected new regenerate conversation:', newDifyConversationId);
+                  // 不立即更新主conversation ID，但存储新ID用于regenerated消息的路由
+                }
+                
+                if (data.event === 'message' && data.answer) {
+                  if (!assistantMessage) {
+                    assistantMessage = {
+                      id: `regenerated_${Date.now()}`,
+                      content: data.answer,
+                      role: 'assistant',
+                      timestamp: new Date(),
+                      metadata: { 
+                        isRegenerated: true, // 🔧 标记为regenerate消息
+                        regenerateConversationId: newDifyConversationId // 🎯 存储新conversation ID用于路由
+                      }
+                    };
+                    setMessages(prev => [...prev, assistantMessage!]);
+                  } else {
+                    assistantMessage.content += data.answer;
+                    setMessages(prev => 
+                      prev.map(msg => 
+                        msg.id === assistantMessage!.id 
+                          ? { ...msg, content: assistantMessage!.content }
+                          : msg
+                      )
+                    );
+                  }
+                }
+              } catch (e) {
+                // 忽略解析错误
+              }
+            }
+          }
+        }
+      } else {
+        // 常规消息：临时移除目标消息后重新生成
+        setMessages(messagesBeforeRegenerate);
+        await sendMessageWithRetry(triggerUserMessage.content);
       }
-      
-      // 备用提取方法：直接查找痛点关键词
-      const fallbackRegex = new RegExp(`痛点${painPointNumber}[:：]?\\s*([^\n\r。]+)`, 'i');
-      const fallbackMatch = content.match(fallbackRegex);
-      if (fallbackMatch) {
-        const result = fallbackMatch[1].trim();
-        console.log(`[PainPoint] 备用提取痛点${painPointNumber}:`, result);
-        return result;
-      }
-      
-      console.warn(`[PainPoint] 无法提取痛点${painPointNumber}内容`);
-      return `痛点${painPointNumber}`;
     } catch (error) {
-      console.error(`[PainPoint] 提取痛点${painPointNumber}出错:`, error);
-      return `痛点${painPointNumber}`;
-    }
-  };
-
-  // 🔧 检测LLM3阶段（痛点精化阶段）
-  const isLLM3Stage = (message: Message): boolean => {
-    return message.content.includes('优化痛点') || 
-           message.content.includes('精化痛点') || 
-           message.content.includes('详细分析') ||
-           (message.content.includes('痛点') && 
-            (message.content.includes('消费者') || message.content.includes('分析')));
-  };
-
-  // 🔧 检测内容策略阶段
-  const isContentStrategyStage = (message: Message): boolean => {
-    return message.content.includes('内容策略') || 
-           message.content.includes('文案策略') ||
-           message.content.includes('营销策略') ||
-           (message.content.includes('策略') && message.content.includes('内容'));
-  };
-
-  // 🔧 检测最终文案阶段
-  const isFinalContentStage = (message: Message): boolean => {
-    return message.content.includes('最终文案') || 
-           message.content.includes('营销文案') ||
-           (message.content.length > 200 && 
-            (message.content.includes('标题') || message.content.includes('正文')));
-  };
-
-  // 🔧 表单提交处理
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    
-    if (!input.trim() || isLoading) {
-      return;
-    }
-    
-    const messageContent = input.trim();
-    setInput(''); // 立即清空输入框
-    setIsLoading(true);
-    setError(null);
-    
-    try {
-      await sendMessageWithRetry(messageContent);
-    } catch (error) {
-      console.error('[Submit] ❌ 消息发送失败:', error);
-      const errorMessage = error instanceof Error ? error.message : '发送消息失败';
-      setError(errorMessage);
-      toast.error(errorMessage);
+      console.error('[Chat] Regenerate Error:', error);
+      setError(error instanceof Error ? error.message : 'An error occurred');
+      // 恢复原始消息列表
+      setMessages(messages);
     } finally {
       setIsLoading(false);
     }
   };
 
-  // 🔧 重试处理
-  const handleRetry = async () => {
-    if (!messages.length || isLoading) return;
-    
-    // 找到最后一条用户消息
-    const lastUserMessage = [...messages].reverse().find(m => m.role === 'user');
-    if (!lastUserMessage) {
-      toast.error('没有找到可重试的消息');
-      return;
-    }
-    
-    console.log('[Retry] 🔄 重试最后一条消息:', lastUserMessage.content.substring(0, 50) + '...');
-    
-    setIsLoading(true);
-    setError(null);
-    
-    try {
-      await sendMessageWithRetry(lastUserMessage.content);
-    } catch (error) {
-      console.error('[Retry] ❌ 重试失败:', error);
-      const errorMessage = error instanceof Error ? error.message : '重试失败';
-      setError(errorMessage);
-      toast.error(errorMessage);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  // 🔧 创建新对话处理
+  
+  // 🔧 增强的新对话功能 - 集成对话历史管理
   const handleNewConversation = () => {
-  // 🔧 新增：检查是否在等待策略确认阶段
-  const isWaitingForStrategyConfirmation = (): boolean => {
-    if (messages.length === 0) return false;
-    const lastMessage = messages[messages.length - 1];
-    return lastMessage.role === 'assistant' && isContentStrategyStage(lastMessage);
+    console.log('[Chat Debug] Starting new conversation with history management');
+    
+    // 使用新的对话历史管理函数
+    createNewConversation();
+    
+    // 🔧 关键修复：发送符合chatflow条件的初始消息来触发信息收集流程
+    // 根据你的chatflow，条件分支0检查是否包含"biubiu"
+    // 但我们应该直接让用户开始信息收集，而不依赖特殊触发词
+    
+    // 添加欢迎消息，指导用户开始信息收集
+    if (welcomeMessage) {
+      setMessages([{
+        id: 'welcome',
+        content: welcomeMessage,
+        role: 'assistant',
+        timestamp: new Date(),
+      }]);
+    }
+    
+    // 🔥 修复：保持认证用户的ID，不要重新生成
+    if (typeof window !== 'undefined') {
+      // 只更新session时间戳，保持现有的用户ID
+      localStorage.setItem('dify_session_timestamp', Date.now().toString());
+      
+      console.log('[Chat Debug] ✅ 保持认证用户ID for fresh conversation:', userId);
+    }
+    
+    // 🔧 提供用户反馈
+    if (typeof window !== 'undefined') {
+      const notification = document.createElement('div');
+      notification.textContent = '✅ 新对话已开始';
+      notification.style.cssText = `
+        position: fixed;
+        top: 20px;
+        right: 20px;
+        background: #10b981;
+        color: white;
+        padding: 12px 20px;
+        border-radius: 8px;
+        font-size: 14px;
+        z-index: 10000;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+        transition: opacity 0.3s ease;
+      `;
+      
+      document.body.appendChild(notification);
+      
+      // 3秒后自动移除通知
+      setTimeout(() => {
+        notification.style.opacity = '0';
+        setTimeout(() => {
+          document.body.removeChild(notification);
+        }, 300);
+      }, 3000);
+    }
+    
+    console.log('[Chat Debug] New conversation initialized with history support');
+    inputRef.current?.focus();
   };
 
-  // 🔧 键盘事件处理
+  // 处理键盘事件
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSubmit(e as any as React.FormEvent);
+      handleSubmit(e as React.FormEvent);
+    }
+  };
+
+  // 处理工作流按钮点击
+  const handleWorkflowButtonClick = async (message: string) => {
+    console.log('🎯 [Workflow Button] Called with message:', message);
+    
+    if (isLoading || !isUserIdReady) {
+      console.warn('🚫 [Workflow Button] Blocked - isLoading:', isLoading, 'isUserIdReady:', isUserIdReady);
+      return;
+    }
+
+    console.log('🔄 [Workflow Button] Starting workflow button click processing');
+
+    const userMessage: Message = {
+      id: `user_${Date.now()}`,
+      content: message,
+      role: 'user',
+      timestamp: new Date(),
+    };
+
+    try {
+      setMessages(prev => [...prev, userMessage]);
+      setIsLoading(true);
+      setError(null);
+      setRetryCount(0);
+
+      console.log('📤 [Workflow Button] Sending message to Dify:', message);
+      await sendMessageWithRetry(userMessage.content);
+      console.log('✅ [Workflow Button] Message sent successfully');
+      
+    } catch (error) {
+      console.error('❌ [Workflow Button] Error:', error);
+      
+      // 更详细的错误信息
+      const errorMessage = error instanceof Error ? error.message : '工作流按钮处理失败';
+      console.error('❌ [Workflow Button] Error details:', {
+        message: errorMessage,
+        stack: error instanceof Error ? error.stack : 'No stack trace',
+        userMessage: message,
+        conversationId,
+        userId
+      });
+      
+      setError(errorMessage);
+      
+      // 添加错误消息到对话
+      const errorMsg: Message = {
+        id: `error_${Date.now()}`,
+        content: `抱歉，处理您的请求时出现错误：${errorMessage}。请稍后重试。`,
+        role: 'assistant',
+        timestamp: new Date(),
+      };
+      setMessages(prev => [...prev, errorMsg]);
+      
+    } finally {
+      console.log('🏁 [Workflow Button] Cleaning up');
+      setIsLoading(false);
+      setWorkflowState(prev => ({ ...prev, isWorkflow: false, currentNodeId: undefined }));
     }
   };
 
@@ -1989,7 +3088,7 @@ export function DifyChatInterface({
             className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-all shadow-sm hover:shadow-md"
             title="Start New Conversation (Ctrl+N or Cmd+N)"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RotateCcw className="w-4 h-4" />
             New Chat
           </button>
         </div>
@@ -1998,70 +3097,119 @@ export function DifyChatInterface({
       {/* 🆕 历史对话面板 */}
       {showHistory && (
         <div className="border-b border-gray-200 bg-gray-50 max-h-64 overflow-y-auto">
-          <div className="p-3">
+          <div className="p-4">
             <div className="flex items-center justify-between mb-3">
-              <h4 className="font-medium text-gray-800">Chat History</h4>
-              <div className="flex items-center gap-2">
-                {migrationStatus.needsMigration && (
+              <h3 className="text-sm font-medium text-gray-900">对话历史</h3>
+              <button
+                onClick={() => setShowHistory(false)}
+                className="p-1 hover:bg-gray-200 rounded"
+                title="关闭历史"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* 🆕 数据迁移提示 */}
+            {migrationStatus.needsMigration && (
+              <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Cloud className="w-4 h-4 text-blue-600" />
+                    <span className="text-sm font-medium text-blue-900">发现本地聊天历史</span>
+                  </div>
                   <button
                     onClick={performMigration}
                     disabled={migrationStatus.isMigrating}
-                    className="text-xs bg-blue-500 hover:bg-blue-600 text-white px-2 py-1 rounded transition-all disabled:opacity-50"
+                    className="flex items-center gap-1 px-3 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
                   >
-                    {migrationStatus.isMigrating ? 'Migrating...' : 'Migrate to Cloud'}
+                    {migrationStatus.isMigrating ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        迁移中...
+                      </>
+                    ) : (
+                      <>
+                        <Cloud className="w-3 h-3" />
+                        迁移到云端
+                      </>
+                    )}
                   </button>
-                )}
+                </div>
+                <p className="text-xs text-blue-700 mt-1">
+                  将本地聊天历史上传到云端，实现跨设备同步
+                </p>
+              </div>
+            )}
+
+            {/* 🆕 同步状态指示器 */}
+            {chatHistory.lastSyncTime && (
+              <div className="mb-3 text-xs text-gray-500 flex items-center gap-1">
+                <Wifi className="w-3 h-3" />
+                最后同步: {chatHistory.lastSyncTime.toLocaleString()}
+              </div>
+            )}
+            
+            {chatHistory.syncStatus === 'syncing' ? (
+              <div className="text-center py-8">
+                <Loader2 className="w-8 h-8 text-blue-500 mx-auto mb-2 animate-spin" />
+                <p className="text-sm text-gray-600">正在加载对话历史...</p>
+                <p className="text-xs text-gray-400 mt-1">请稍候</p>
+              </div>
+            ) : chatHistory.conversations.length === 0 ? (
+              <div className="text-center py-8">
+                <Cloud className="w-8 h-8 text-gray-300 mx-auto mb-2" />
+                <p className="text-sm text-gray-500">暂无云端对话历史</p>
+                <p className="text-xs text-gray-400 mt-1">新的对话会自动同步到云端</p>
+                {/* 🔧 添加手动刷新按钮 */}
                 <button
                   onClick={() => loadCloudConversations(true)}
-                  disabled={chatHistory.syncStatus === 'syncing'}
-                  className="text-xs bg-gray-200 hover:bg-gray-300 text-gray-700 px-2 py-1 rounded transition-all disabled:opacity-50"
+                  className="mt-2 text-xs text-blue-600 hover:text-blue-700 underline"
                 >
-                  <RefreshCw className={cn("w-3 h-3", chatHistory.syncStatus === 'syncing' && 'animate-spin')} />
+                  手动刷新
                 </button>
               </div>
-            </div>
-            
-            {chatHistory.conversations.length === 0 ? (
-              <p className="text-sm text-gray-500 text-center py-4">No conversation history</p>
             ) : (
-              <div className="space-y-1 max-h-48 overflow-y-auto">
-                {chatHistory.conversations.map(conv => (
+              <div className="space-y-2">
+                {chatHistory.conversations.map((conversation) => (
                   <div
-                    key={conv.id}
+                    key={conversation.id}
                     className={cn(
-                      "p-2 rounded-lg cursor-pointer transition-all text-sm border",
-                      chatHistory.currentConversationId === conv.id
-                        ? "bg-blue-100 border-blue-200 text-blue-800"
-                        : "bg-white border-gray-200 hover:bg-gray-50"
+                      "flex items-center justify-between p-3 rounded-lg cursor-pointer transition-all",
+                      conversation.id === chatHistory.currentConversationId
+                        ? "bg-blue-100 border border-blue-200"
+                        : "bg-white hover:bg-gray-100 border border-gray-200"
                     )}
-                    onClick={() => loadConversationFromHistory(conv.id)}
+                    onClick={async () => await loadConversationFromHistory(conversation.id)}
                   >
-                    <div className="flex justify-between items-start gap-2">
-                      <div className="flex-1 min-w-0">
-                        <p className="font-medium truncate">{conv.title}</p>
-                        <p className="text-gray-500 text-xs truncate">{conv.lastMessage}</p>
-                        <div className="flex items-center gap-2 mt-1">
-                          <span className="text-gray-400 text-xs">
-                            {conv.lastMessageTime.toLocaleDateString()}
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 mb-1">
+                        <h4 className="text-sm font-medium text-gray-900 truncate">
+                          {conversation.title}
+                        </h4>
+                        {conversation.id === chatHistory.currentConversationId && (
+                          <span className="text-xs bg-blue-500 text-white px-1.5 py-0.5 rounded">
+                            当前
                           </span>
-                          <span className="text-gray-400 text-xs">•</span>
-                          <span className="text-gray-400 text-xs">{conv.messageCount} messages</span>
-                          {conv.workflowState?.isWorkflow && (
-                            <span className="text-blue-500 text-xs bg-blue-50 px-1 rounded">Workflow</span>
-                          )}
-                        </div>
+                        )}
                       </div>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteConversation(conv.id);
-                        }}
-                        className="text-gray-400 hover:text-red-500 transition-colors"
-                        title="Delete conversation"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                      <p className="text-xs text-gray-500 truncate">
+                        {conversation.lastMessage}
+                      </p>
+                      <div className="flex items-center gap-3 mt-1 text-xs text-gray-400">
+                        <span>{conversation.messageCount} 条消息</span>
+                        <span>{conversation.lastMessageTime.toLocaleDateString()}</span>
+                      </div>
                     </div>
+                    <button
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        await deleteConversation(conversation.id);
+                      }}
+                      className="ml-2 p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded transition-all"
+                      title="删除对话"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 ))}
               </div>
@@ -2070,221 +3218,413 @@ export function DifyChatInterface({
         </div>
       )}
 
-      {/* Messages Area with Pain Point Navigation */}
-      <div className="flex-1 overflow-hidden flex flex-col">
-        {/* 🆕 Pain Point Tab Navigation */}
-        {painPointVersions.length > 1 && (
-          <PainPointTabNavigation
-            versions={painPointVersions}
-            activeVersionId={activeVersionId}
-            onVersionSwitch={switchVersion}
-            onAddNewVersion={addNewVersion}
-            canRegenerate={canRegenerate}
-            maxRegenerateCount={maxRegenerateCount}
-            regenerateCount={regenerateCount}
-          />
-        )}
-        
-        {/* Messages Display */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {/* 🆕 Pain Point Branch Content */}
-          <PainPointBranchContent
-            messages={getActiveVersionMessages()}
-            onWorkflowButtonClick={handleWorkflowButtonClick}
-            onRegenerateResponse={handleRegenerateResponse}
-            isLoading={isLoading}
-            isLLM3Stage={isLLM3Stage}
-            isContentStrategyStage={isContentStrategyStage}
-            isFinalContentStage={isFinalContentStage}
-            extractPainPointContent={extractPainPointContent}
-          />
-          
-          {/* Loading Indicator */}
-          {isLoading && (
-            <div className="flex gap-3 justify-start">
+      {/* Messages Container */}
+      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {/* 恢复正常消息展示，暂时移除分支逻辑 */}
+        {messages.map((message) => (
+          <div
+            key={message.id}
+            className={cn(
+              "flex gap-3",
+              message.role === 'user' ? 'justify-end' : 'justify-start'
+            )}
+          >
+            {message.role === 'assistant' && (
               <div className="flex-shrink-0 w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center">
                 <Bot className="w-5 h-5 text-blue-600" />
               </div>
-              <div className="bg-gray-100 rounded-lg px-4 py-3 max-w-[70%]">
-                <div className="flex items-center gap-2 mb-2">
-                  <Loader2 className="w-4 h-4 animate-spin text-gray-600" />
-                  <span className="text-gray-600">
-                    {showWorkflowProgress ? '处理复杂工作流中，请耐心等待...' : 'AI思考中...'}
-                  </span>
-                  {retryCount > 0 && (
-                    <span className="text-xs text-orange-600">
-                      (重试 {retryCount}/3)
-                    </span>
+            )}
+            
+            <div className="flex flex-col">
+              <div
+                className={cn(
+                  "max-w-[70%] rounded-lg px-4 py-3",
+                  message.role === 'user'
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-gray-100 text-gray-800'
+                )}
+              >
+                <p className="whitespace-pre-wrap break-words">
+                  {/* 痛点消息显示当前激活版本的内容 */}
+                  {message.content.includes('"problem":') && message.content.includes('"justification":') && painPointVersions.length > 0
+                    ? (() => {
+                        const activeVersionMessages = getActiveVersionMessages();
+                        const activePainPointMessage = activeVersionMessages.find(m => 
+                          m.content.includes('"problem":') && m.content.includes('"justification":')
+                        );
+                        return activePainPointMessage?.content || message.content;
+                      })()
+                    : message.content
+                  }
+                </p>
+                <span className={cn(
+                  "text-xs mt-2 block",
+                  message.role === 'user' ? 'text-blue-200' : 'text-gray-500'
+                )}>
+                  {message.timestamp.toLocaleTimeString()}
+                </span>
+              </div>
+              
+              {/* Buttons for assistant messages */}
+              {message.role === 'assistant' && message.id !== 'welcome' && (
+                <div className="mt-2 flex gap-2">
+                  {/* Standard Regenerate button - disabled for COMPLETENESS, LLM3, content strategy stages, and pain points */}
+                  {!message.content.includes('COMPLETENESS: 4') && 
+                   !isLLM3Stage(message) && 
+                   !isContentStrategyStage(message) && 
+                   !(message.content.includes('"problem":') && message.content.includes('"justification":')) && (
+                    <button
+                      onClick={() => handleRegenerateResponse(messages.indexOf(message))}
+                      disabled={isLoading}
+                      className="inline-flex items-center gap-1 text-xs bg-gray-200 hover:bg-gray-300 text-gray-700 px-2 py-1 rounded transition-all disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Regenerate
+                    </button>
+                  )}
+                  
+                  
+                  {/* Workflow stage button - Start Generating Pain Points */}
+                  {message.content.includes('COMPLETENESS: 4') && !message.metadata?.isRegenerated && (
+                    <button
+                      onClick={() => {
+                        // 🔧 修复：使用同步调用避免白屏，添加错误处理
+                        try {
+                          console.log('🎯 [Button Click] Starting pain point generation');
+                          console.log('🔍 [Button Click] Current state:', {
+                            isLoading,
+                            conversationId,
+                            messages_count: messages.length,
+                            userId
+                          });
+                          
+                          // 使用同步调用，让handleWorkflowButtonClick内部处理异步逻辑
+                          handleWorkflowButtonClick('开始生成痛点');
+                        } catch (error) {
+                          console.error('❌ [Button Click] Error in Start Generating Pain Points:', error);
+                          setError('启动痛点生成失败，请重试');
+                        }
+                      }}
+                      disabled={isLoading}
+                      className="inline-flex items-center gap-1 text-xs bg-blue-500 hover:bg-blue-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                    >
+                      <Play className="w-3 h-3" />
+                      Start Generating Pain Points
+                    </button>
+                  )}
+                  
+                  {/* Pain point selection */}
+                  {message.content.includes('"problem":') && message.content.includes('"justification":') && !isLLM3Stage(message) && (
+                    <div className="mt-2 space-y-3">
+                      
+                      {/* Pain point selection buttons - show from current active version */}
+                      <div className="flex gap-2 flex-wrap">
+                        <button
+                          onClick={() => {
+                            // 🎯 发送完整的痛点内容给Dify，确保精确匹配
+                            const painPointContent = extractPainPointContent(message.content, 1);
+                            const selectionMessage = painPointContent || '痛点1';
+                            console.log('🎯 [Pain Point] Sending detailed pain point 1 to Dify:', selectionMessage.substring(0, 100) + '...');
+                            handleWorkflowButtonClick(selectionMessage);
+                          }}
+                          disabled={isLoading}
+                          className="inline-flex items-center gap-1 text-xs bg-green-500 hover:bg-green-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                        >
+                          <CheckCircle className="w-3 h-3" />
+                          Pain Point 1
+                        </button>
+                        <button
+                          onClick={() => {
+                            // 🎯 发送完整的痛点内容给Dify，确保精确匹配
+                            const painPointContent = extractPainPointContent(message.content, 2);
+                            const selectionMessage = painPointContent || '痛点2';
+                            console.log('🎯 [Pain Point] Sending detailed pain point 2 to Dify:', selectionMessage.substring(0, 100) + '...');
+                            handleWorkflowButtonClick(selectionMessage);
+                          }}
+                          disabled={isLoading}
+                          className="inline-flex items-center gap-1 text-xs bg-green-500 hover:bg-green-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                        >
+                          <CheckCircle className="w-3 h-3" />
+                          Pain Point 2
+                        </button>
+                        <button
+                          onClick={() => {
+                            // 🎯 发送完整的痛点内容给Dify，确保精确匹配
+                            const painPointContent = extractPainPointContent(message.content, 3);
+                            const selectionMessage = painPointContent || '痛点3';
+                            console.log('🎯 [Pain Point] Sending detailed pain point 3 to Dify:', selectionMessage.substring(0, 100) + '...');
+                            handleWorkflowButtonClick(selectionMessage);
+                          }}
+                          disabled={isLoading}
+                          className="inline-flex items-center gap-1 text-xs bg-green-500 hover:bg-green-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                        >
+                          <CheckCircle className="w-3 h-3" />
+                          Pain Point 3
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  
+                  {/* Generate content strategy button after LLM3 - but not if this message is already content strategy */}
+                  {isLLM3Stage(message) && 
+                   !isContentStrategyStage(message) && 
+                   !message.content.includes('COMPLETENESS: 4') && 
+                   !messages.slice(messages.indexOf(message) + 1).some(m => isContentStrategyStage(m)) && (
+                    <div className="mt-2">
+                      <button
+                        onClick={() => handleWorkflowButtonClick('biubiu')}
+                        disabled={isLoading}
+                        className="inline-flex items-center gap-1 text-xs bg-orange-500 hover:bg-orange-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                      >
+                        <FileText className="w-3 h-3" />
+                        Generate Content Strategy
+                      </button>
+                    </div>
+                  )}
+                  
+                  {/* Confirmation button after content strategy report */}
+                  {isContentStrategyStage(message) && (
+                    <div className="mt-2">
+                      <button
+                        onClick={() => handleWorkflowButtonClick('确认')}
+                        disabled={isLoading}
+                        className="inline-flex items-center gap-1 text-xs bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                      >
+                        <CheckCircle className="w-3 h-3" />
+                        Confirm & Continue
+                      </button>
+                    </div>
+                  )}
+                  
+                  {/* Regenerate button for final content output - uses standard regenerate */}
+                  {isFinalContentStage(message) && (
+                    <div className="mt-2">
+                      <button
+                        onClick={() => {
+                          // 🔧 最终文案使用标准regenerate，保持完整context
+                          const messageIndex = messages.indexOf(message);
+                          console.log('[Final Content] Using standard regenerate to preserve context');
+                          handleRegenerateResponse(messageIndex);
+                        }}
+                        disabled={isLoading}
+                        className="inline-flex items-center gap-1 text-xs bg-green-500 hover:bg-green-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Regenerate Content
+                      </button>
+                    </div>
+                  )}
+
+                  {/* New conversation button for explanation messages */}
+                  {message.metadata?.showNewConversationButton && (
+                    <div className="mt-2">
+                      <button
+                        onClick={handleNewConversation}
+                        disabled={isLoading}
+                        className="inline-flex items-center gap-1 text-xs bg-blue-500 hover:bg-blue-600 text-white px-3 py-1 rounded transition-all disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        新对话
+                      </button>
+                    </div>
                   )}
                 </div>
-                
-                {/* 工作流进度显示 */}
-                {showWorkflowProgress && workflowState.isWorkflow && (
-                  <div className="mt-3 space-y-2">
-                    <div className="text-xs text-gray-500 mb-2 flex justify-between items-center">
-                      <span>工作流执行进度</span>
-                      <span className="font-medium">
-                        {workflowState.completedNodes}/{workflowState.totalNodes || workflowState.nodes.length} 个节点已完成
-                      </span>
+              )}
+            </div>
+            
+            {message.role === 'user' && (
+              <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gray-200 flex items-center justify-center">
+                <User className="w-5 h-5 text-gray-600" />
+              </div>
+            )}
+          </div>
+        ))}
+        
+        {/* Loading Indicator */}
+        {isLoading && (
+          <div className="flex gap-3 justify-start">
+            <div className="flex-shrink-0 w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center">
+              <Bot className="w-5 h-5 text-blue-600" />
+            </div>
+            <div className="bg-gray-100 rounded-lg px-4 py-3 max-w-[70%]">
+              <div className="flex items-center gap-2 mb-2">
+                <Loader2 className="w-4 h-4 animate-spin text-gray-600" />
+                <span className="text-gray-600">
+                  {showWorkflowProgress ? '处理复杂工作流中，请耐心等待...' : 'AI思考中...'}
+                </span>
+                {retryCount > 0 && (
+                  <span className="text-xs text-orange-600">
+                    (重试 {retryCount}/3)
+                  </span>
+                )}
+              </div>
+              
+              {/* 工作流进度显示 */}
+              {showWorkflowProgress && workflowState.isWorkflow && (
+                <div className="mt-3 space-y-2">
+                  <div className="text-xs text-gray-500 mb-2 flex justify-between items-center">
+                    <span>工作流执行进度</span>
+                    <span className="font-medium">
+                      {workflowState.completedNodes}/{workflowState.totalNodes || workflowState.nodes.length} 个节点已完成
+                    </span>
+                  </div>
+                  
+                  {/* 进度条 */}
+                  {workflowState.nodes.length > 0 && (
+                    <div className="w-full bg-gray-200 rounded-full h-2 mb-3">
+                      <div 
+                        className="bg-blue-600 h-2 rounded-full transition-all duration-300"
+                        style={{ 
+                          width: `${((workflowState.totalNodes || workflowState.nodes.length) > 0) 
+                            ? (workflowState.completedNodes / (workflowState.totalNodes || workflowState.nodes.length)) * 100 
+                            : 0}%` 
+                        }}
+                      />
                     </div>
-                    
-                    {/* 进度条 */}
-                    {workflowState.nodes.length > 0 && (
-                      <div className="w-full bg-gray-200 rounded-full h-2 mb-3">
+                  )}
+
+                  {/* 节点状态列表 - 增强显示 */}
+                  <div className="max-h-40 overflow-y-auto space-y-1">
+                    {workflowState.nodes.map((node) => {
+                      const NodeIcon = getNodeIcon(node.nodeType);
+                      return (
                         <div 
-                          className="bg-blue-600 h-2 rounded-full transition-all duration-300"
-                          style={{ 
-                            width: `${((workflowState.totalNodes || workflowState.nodes.length) > 0) 
-                              ? (workflowState.completedNodes / (workflowState.totalNodes || workflowState.nodes.length)) * 100 
-                              : 0}%` 
-                          }}
-                        />
-                      </div>
-                    )}
+                          key={node.nodeId} 
+                          className={cn(
+                            "flex items-center gap-3 text-xs p-2 rounded-lg transition-all duration-200",
+                            node.status === 'running' && "bg-blue-50 border border-blue-200 shadow-sm",
+                            node.status === 'completed' && "bg-green-50 border border-green-200 shadow-sm",
+                            node.status === 'failed' && "bg-red-50 border border-red-200 shadow-sm",
+                            node.status === 'waiting' && "bg-gray-50 border border-gray-100"
+                          )}
+                        >
+                          {/* 节点类型图标 */}
+                          <div className="flex-shrink-0">
+                            <NodeIcon className={cn(
+                              "w-4 h-4",
+                              node.status === 'running' && "text-blue-600",
+                              node.status === 'completed' && "text-green-600", 
+                              node.status === 'failed' && "text-red-600",
+                              node.status === 'waiting' && "text-gray-400"
+                            )} />
+                          </div>
 
-                    {/* 节点状态列表 */}
-                    <div className="max-h-40 overflow-y-auto space-y-1">
-                      {workflowState.nodes.map((node) => {
-                        const NodeIcon = getNodeIcon(node.nodeType);
-                        return (
-                          <div 
-                            key={node.nodeId} 
-                            className={cn(
-                              "flex items-center gap-3 text-xs p-2 rounded-lg transition-all duration-200",
-                              node.status === 'running' && "bg-blue-50 border border-blue-200 shadow-sm",
-                              node.status === 'completed' && "bg-green-50 border border-green-200 shadow-sm",
-                              node.status === 'failed' && "bg-red-50 border border-red-200 shadow-sm",
-                              node.status === 'waiting' && "bg-gray-50 border border-gray-100"
-                            )}
-                          >
-                            {/* 节点类型图标 */}
-                            <div className="flex-shrink-0">
-                              <NodeIcon className={cn(
-                                "w-4 h-4",
-                                node.status === 'running' && "text-blue-600",
-                                node.status === 'completed' && "text-green-600", 
-                                node.status === 'failed' && "text-red-600",
-                                node.status === 'waiting' && "text-gray-400"
-                              )} />
+                          {/* 状态图标 */}
+                          <div className="flex-shrink-0">
+                            {node.status === 'waiting' && <Clock className="w-3 h-3 text-gray-400" />}
+                            {node.status === 'running' && <Loader2 className="w-3 h-3 animate-spin text-blue-600" />}
+                            {node.status === 'completed' && <CheckCircle className="w-3 h-3 text-green-600" />}
+                            {node.status === 'failed' && <AlertCircle className="w-3 h-3 text-red-600" />}
+                          </div>
+                          
+                          {/* 节点信息 */}
+                          <div className="flex-1 min-w-0">
+                            <div className={cn(
+                              "font-medium truncate",
+                              node.status === 'running' && "text-blue-700",
+                              node.status === 'completed' && "text-green-700",
+                              node.status === 'failed' && "text-red-700",
+                              node.status === 'waiting' && "text-gray-600"
+                            )}>
+                              {node.nodeTitle || node.nodeName}
                             </div>
-
-                            {/* 状态图标 */}
-                            <div className="flex-shrink-0">
-                              {node.status === 'waiting' && <Clock className="w-3 h-3 text-gray-400" />}
-                              {node.status === 'running' && <Loader2 className="w-3 h-3 animate-spin text-blue-600" />}
-                              {node.status === 'completed' && <CheckCircle className="w-3 h-3 text-green-600" />}
-                              {node.status === 'failed' && <AlertCircle className="w-3 h-3 text-red-600" />}
-                            </div>
-                            
-                            {/* 节点信息 */}
-                            <div className="flex-1 min-w-0">
-                              <div className={cn(
-                                "font-medium truncate",
-                                node.status === 'running' && "text-blue-700",
-                                node.status === 'completed' && "text-green-700",
-                                node.status === 'failed' && "text-red-700",
-                                node.status === 'waiting' && "text-gray-600"
-                              )}>
-                                {node.nodeTitle || node.nodeName}
-                              </div>
-                              {node.nodeType && (
-                                <div className="text-gray-500 text-xs truncate">
-                                  {node.nodeType}
-                                </div>
-                              )}
-                              {node.error && (
-                                <div className="text-red-600 text-xs mt-1 truncate">
-                                  错误: {node.error}
-                                </div>
-                              )}
-                            </div>
-
-                            {/* 执行时间 */}
-                            {node.status === 'running' && node.startTime && (
-                              <div className="text-gray-500 text-xs bg-white/50 px-1 py-0.5 rounded">
-                                {Math.floor((Date.now() - node.startTime.getTime()) / 1000)}s
+                            {node.nodeType && (
+                              <div className="text-gray-500 text-xs truncate">
+                                {node.nodeType}
                               </div>
                             )}
-                            {node.status === 'completed' && node.startTime && node.endTime && (
-                              <div className="text-gray-500 text-xs bg-white/50 px-1 py-0.5 rounded">
-                                {Math.floor((node.endTime.getTime() - node.startTime.getTime()) / 1000)}s
-                              </div>
-                            )}
-
-                            {/* 正在运行的动态指示器 */}
-                            {node.status === 'running' && (
-                              <div className="flex-shrink-0">
-                                <div className="w-2 h-2 bg-blue-600 rounded-full animate-pulse"></div>
+                            {node.error && (
+                              <div className="text-red-600 text-xs mt-1 truncate">
+                                错误: {node.error}
                               </div>
                             )}
                           </div>
-                        );
-                      })}
-                    </div>
+
+                          {/* 执行时间 */}
+                          {node.status === 'running' && node.startTime && (
+                            <div className="text-gray-500 text-xs bg-white/50 px-1 py-0.5 rounded">
+                              {Math.floor((Date.now() - node.startTime.getTime()) / 1000)}s
+                            </div>
+                          )}
+                          {node.status === 'completed' && node.startTime && node.endTime && (
+                            <div className="text-gray-500 text-xs bg-white/50 px-1 py-0.5 rounded">
+                              {Math.floor((node.endTime.getTime() - node.startTime.getTime()) / 1000)}s
+                            </div>
+                          )}
+
+                          {/* 正在运行的动态指示器 */}
+                          {node.status === 'running' && (
+                            <div className="flex-shrink-0">
+                              <div className="w-2 h-2 bg-blue-600 rounded-full animate-pulse"></div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
-                )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+        
+        {/* Enhanced Error Message */}
+        {error && (
+          <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg">
+            <div className="flex items-start gap-2 mb-3">
+              <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 flex-shrink-0" />
+              <div className="flex-1">
+                <p className="text-sm font-medium mb-1">发生错误</p>
+                <p className="text-sm">{error}</p>
               </div>
             </div>
-          )}
-          
-          {/* Enhanced Error Message */}
-          {error && (
-            <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg">
-              <div className="flex items-start gap-2 mb-3">
-                <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 flex-shrink-0" />
-                <div className="flex-1">
-                  <p className="text-sm font-medium mb-1">发生错误</p>
-                  <p className="text-sm">{error}</p>
-                </div>
-              </div>
-              
-              {/* Action buttons */}
-              <div className="flex gap-2 flex-wrap">
-                {enableRetry && (
-                  <button
-                    onClick={handleRetry}
-                    disabled={isLoading}
-                    className="inline-flex items-center gap-1 text-xs bg-red-100 hover:bg-red-200 text-red-700 px-3 py-2 rounded transition-all disabled:opacity-50"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    重试发送
-                  </button>
-                )}
-                
+            
+            {/* Action buttons */}
+            <div className="flex gap-2 flex-wrap">
+              {enableRetry && (
                 <button
-                  onClick={handleNewConversation}
+                  onClick={handleRetry}
                   disabled={isLoading}
-                  className="inline-flex items-center gap-2 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-all disabled:opacity-50 shadow-sm hover:shadow-md"
+                  className="inline-flex items-center gap-1 text-xs bg-red-100 hover:bg-red-200 text-red-700 px-3 py-2 rounded transition-all disabled:opacity-50"
                 >
-                  <RefreshCw className="w-4 h-4" />
-                  新对话
+                  <RotateCcw className="w-3 h-3" />
+                  重试发送
                 </button>
-                
-                {process.env.NODE_ENV === 'development' && (
-                  <button
-                    onClick={() => {
-                      if (typeof window !== 'undefined' && (window as any).debugChat) {
-                        (window as any).debugChat.debugWorkflowStatus();
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded transition-all"
-                  >
-                    🔧 调试信息
-                  </button>
-                )}
-                
+              )}
+              
+              <button
+                onClick={handleNewConversation}
+                disabled={isLoading}
+                className="inline-flex items-center gap-2 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-all disabled:opacity-50 shadow-sm hover:shadow-md"
+              >
+                <RotateCcw className="w-4 h-4" />
+                新对话
+              </button>
+              
+              {process.env.NODE_ENV === 'development' && (
                 <button
-                  onClick={() => setError(null)}
+                  onClick={() => {
+                    if (typeof window !== 'undefined' && (window as any).debugChat) {
+                      (window as any).debugChat.debugWorkflowStatus();
+                    }
+                  }}
                   className="inline-flex items-center gap-1 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded transition-all"
                 >
-                  ✕ 关闭
+                  🔧 调试信息
                 </button>
-              </div>
+              )}
+              
+              <button
+                onClick={() => setError(null)}
+                className="inline-flex items-center gap-1 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded transition-all"
+              >
+                ✕ 关闭
+              </button>
             </div>
-          )}
-          
-          <div ref={messagesEndRef} />
-        </div>
+          </div>
+        )}
+        
+        <div ref={messagesEndRef} />
       </div>
 
       {/* Input Form */}
@@ -2324,6 +3664,7 @@ export function DifyChatInterface({
           {input.length} / 2000 characters
         </div>
       </form>
+
     </div>
   );
 }

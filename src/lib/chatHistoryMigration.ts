@@ -1,136 +1,280 @@
-interface MigrationStatus {
-  hasLocalData: boolean;
-  hasMigrated: boolean;
-  localConversationCount: number;
-  lastMigrationTime?: Date;
+/**
+ * Chat History 迁移工具
+ * 将localStorage中的聊天历史迁移到Supabase云端存储
+ */
+
+import { cloudChatHistory } from './cloudChatHistory';
+
+export interface LocalStorageConversation {
+  id: string;
+  title: string;
+  lastMessage: string;
+  lastMessageTime: Date;
+  messageCount: number;
+  messages: Array<{
+    id: string;
+    content: string;
+    role: 'user' | 'assistant';
+    timestamp: Date;
+    metadata?: Record<string, unknown>;
+  }>;
+  workflowState?: {
+    isWorkflow: boolean;
+    nodes: any[];
+    completedNodes: number;
+    [key: string]: any;
+  };
 }
 
-interface MigrationResult {
-  success: boolean;
-  migratedConversations: number;
-  errors: string[];
+export interface LocalStorageChatHistory {
+  conversations: LocalStorageConversation[];
+  currentConversationId: string | null;
 }
 
 class ChatHistoryMigration {
-  private readonly MIGRATION_KEY = 'chat_history_migration_status';
-  private readonly LOCAL_CONVERSATIONS_KEY = 'dify_conversations';
+  /**
+   * 检查是否有localStorage数据需要迁移
+   */
+  async checkForLocalData(): Promise<{
+    hasLocalData: boolean;
+    conversationCount: number;
+    totalMessages: number;
+  }> {
+    if (typeof window === 'undefined') {
+      return { hasLocalData: false, conversationCount: 0, totalMessages: 0 };
+    }
 
-  async getMigrationStatus(): Promise<MigrationStatus> {
     try {
-      // Check for local data
-      const localData = localStorage.getItem(this.LOCAL_CONVERSATIONS_KEY);
-      const hasLocalData = !!(localData && JSON.parse(localData).length > 0);
+      const savedHistory = localStorage.getItem('dify_chat_history');
+      if (!savedHistory) {
+        return { hasLocalData: false, conversationCount: 0, totalMessages: 0 };
+      }
 
-      // Check migration status
-      const migrationStatus = localStorage.getItem(this.MIGRATION_KEY);
-      const hasMigrated = migrationStatus === 'completed';
-
-      const localConversationCount = hasLocalData ? JSON.parse(localData).length : 0;
-
-      console.log('[Migration] Status check:', {
-        hasLocalData,
-        hasMigrated,
-        localConversationCount
-      });
+      const localHistory: LocalStorageChatHistory = JSON.parse(savedHistory);
+      const totalMessages = localHistory.conversations.reduce(
+        (sum, conv) => sum + conv.messages.length, 0
+      );
 
       return {
-        hasLocalData,
-        hasMigrated,
-        localConversationCount,
-        lastMigrationTime: hasMigrated ? new Date() : undefined
+        hasLocalData: true,
+        conversationCount: localHistory.conversations.length,
+        totalMessages
       };
     } catch (error) {
-      console.error('[Migration] Error checking status:', error);
-      return {
-        hasLocalData: false,
-        hasMigrated: false,
-        localConversationCount: 0
-      };
+      console.warn('Failed to check local data:', error);
+      return { hasLocalData: false, conversationCount: 0, totalMessages: 0 };
     }
   }
 
-  async migrateToCloud(): Promise<MigrationResult> {
-    try {
-      console.log('[Migration] Starting migration to cloud...');
+  /**
+   * 从localStorage读取聊天历史
+   */
+  private getLocalChatHistory(): LocalStorageChatHistory | null {
+    if (typeof window === 'undefined') return null;
 
-      const localData = localStorage.getItem(this.LOCAL_CONVERSATIONS_KEY);
-      if (!localData) {
-        return {
-          success: true,
-          migratedConversations: 0,
-          errors: []
-        };
+    try {
+      const savedHistory = localStorage.getItem('dify_chat_history');
+      if (!savedHistory) return null;
+
+      const parsedHistory: LocalStorageChatHistory = JSON.parse(savedHistory);
+      
+      // 转换日期字符串回Date对象
+      parsedHistory.conversations.forEach(conv => {
+        conv.lastMessageTime = new Date(conv.lastMessageTime);
+        conv.messages.forEach(msg => {
+          msg.timestamp = new Date(msg.timestamp);
+        });
+      });
+
+      return parsedHistory;
+    } catch (error) {
+      console.error('Failed to parse local chat history:', error);
+      return null;
+    }
+  }
+
+  /**
+   * 执行完整迁移
+   */
+  async migrateToCloud(): Promise<{
+    success: boolean;
+    migratedConversations: number;
+    migratedMessages: number;
+    errors: string[];
+  }> {
+    const result = {
+      success: false,
+      migratedConversations: 0,
+      migratedMessages: 0,
+      errors: [] as string[]
+    };
+
+    try {
+      const localHistory = this.getLocalChatHistory();
+      if (!localHistory || localHistory.conversations.length === 0) {
+        result.success = true;
+        return result;
       }
 
-      const conversations = JSON.parse(localData);
-      const errors: string[] = [];
-      let migratedCount = 0;
+      console.log(`🚀 开始迁移 ${localHistory.conversations.length} 个对话到云端...`);
 
-      // Simulate migration process
-      for (const conversation of conversations) {
+      // 逐个迁移对话
+      for (const conversation of localHistory.conversations) {
         try {
-          console.log(`[Migration] Migrating conversation: ${conversation.title}`);
+          const cloudConversationId = await cloudChatHistory.saveConversation(
+            conversation.title,
+            conversation.messages.map(msg => ({
+              id: msg.id,
+              content: msg.content,
+              role: msg.role,
+              timestamp: msg.timestamp,
+              metadata: msg.metadata
+            })),
+            conversation.workflowState,
+            conversation.id // 使用原始ID作为dify_conversation_id
+          );
+
+          result.migratedConversations++;
+          result.migratedMessages += conversation.messages.length;
           
-          // In a real implementation, this would save to Supabase
-          // For now, we just simulate the process
-          await new Promise(resolve => setTimeout(resolve, 100));
-          
-          migratedCount++;
+          console.log(`✅ 迁移对话: ${conversation.title} (${conversation.messages.length} 条消息)`);
         } catch (error) {
-          const errorMsg = `Failed to migrate conversation ${conversation.title}: ${error}`;
+          const errorMsg = `Failed to migrate conversation "${conversation.title}": ${error}`;
+          result.errors.push(errorMsg);
           console.error(errorMsg);
-          errors.push(errorMsg);
         }
       }
 
-      // Mark migration as completed
-      localStorage.setItem(this.MIGRATION_KEY, 'completed');
-      localStorage.setItem(`${this.MIGRATION_KEY}_time`, new Date().toISOString());
+      // 如果没有严重错误，标记为成功
+      if (result.migratedConversations > 0 || result.errors.length === 0) {
+        result.success = true;
+      }
 
-      console.log('[Migration] Migration completed:', {
-        migratedCount,
-        errors: errors.length
-      });
+      console.log(`📊 迁移完成: ${result.migratedConversations} 个对话, ${result.migratedMessages} 条消息`);
+      
+      if (result.errors.length > 0) {
+        console.warn(`⚠️ ${result.errors.length} 个错误:`, result.errors);
+      }
 
-      return {
-        success: errors.length === 0,
-        migratedConversations: migratedCount,
-        errors
-      };
+      return result;
     } catch (error) {
-      console.error('[Migration] Migration failed:', error);
-      return {
-        success: false,
-        migratedConversations: 0,
-        errors: [error instanceof Error ? error.message : 'Unknown error']
-      };
+      result.errors.push(`Migration failed: ${error}`);
+      console.error('迁移过程中发生致命错误:', error);
+      return result;
     }
   }
 
-  async cleanupLocalData(): Promise<void> {
+  /**
+   * 备份localStorage数据
+   */
+  async backupLocalData(): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+
     try {
-      console.log('[Migration] Cleaning up local data...');
-      
-      // Remove old local conversation data
-      localStorage.removeItem(this.LOCAL_CONVERSATIONS_KEY);
-      localStorage.removeItem('dify_messages');
-      localStorage.removeItem('dify_conversation_history');
-      
-      console.log('[Migration] Local data cleanup completed');
+      const localHistory = this.getLocalChatHistory();
+      if (!localHistory) return true; // 没有数据需要备份
+
+      const backup = {
+        timestamp: new Date().toISOString(),
+        device_id: cloudChatHistory.getDeviceId(),
+        data: localHistory
+      };
+
+      localStorage.setItem('dify_chat_history_backup', JSON.stringify(backup));
+      console.log('✅ 本地数据已备份到 dify_chat_history_backup');
+      return true;
     } catch (error) {
-      console.error('[Migration] Error cleaning up local data:', error);
+      console.error('备份本地数据失败:', error);
+      return false;
     }
   }
 
-  async resetMigrationStatus(): Promise<void> {
+  /**
+   * 清理localStorage数据（在成功迁移后）
+   */
+  async cleanupLocalData(): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+
     try {
-      localStorage.removeItem(this.MIGRATION_KEY);
-      localStorage.removeItem(`${this.MIGRATION_KEY}_time`);
-      console.log('[Migration] Migration status reset');
+      // 先备份
+      await this.backupLocalData();
+      
+      // 清理主要的历史数据
+      localStorage.removeItem('dify_chat_history');
+      
+      // 保留备份和迁移标记
+      localStorage.setItem('dify_chat_migrated_to_cloud', new Date().toISOString());
+      
+      console.log('✅ 本地数据清理完成，已迁移到云端');
+      return true;
     } catch (error) {
-      console.error('[Migration] Error resetting migration status:', error);
+      console.error('清理本地数据失败:', error);
+      return false;
     }
+  }
+
+  /**
+   * 检查是否已经迁移过
+   */
+  hasMigratedToCloud(): boolean {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('dify_chat_migrated_to_cloud') !== null;
+  }
+
+  /**
+   * 恢复本地数据（紧急情况下使用）
+   */
+  async restoreFromBackup(): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+
+    try {
+      const backup = localStorage.getItem('dify_chat_history_backup');
+      if (!backup) {
+        console.warn('没有找到备份数据');
+        return false;
+      }
+
+      const backupData = JSON.parse(backup);
+      localStorage.setItem('dify_chat_history', JSON.stringify(backupData.data));
+      localStorage.removeItem('dify_chat_migrated_to_cloud');
+      
+      console.log('✅ 从备份恢复本地数据成功');
+      return true;
+    } catch (error) {
+      console.error('恢复备份数据失败:', error);
+      return false;
+    }
+  }
+
+  /**
+   * 获取迁移状态摘要
+   */
+  async getMigrationStatus(): Promise<{
+    hasLocalData: boolean;
+    hasMigrated: boolean;
+    cloudConversationCount: number;
+    localDataInfo: { conversationCount: number; totalMessages: number };
+  }> {
+    const localDataInfo = await this.checkForLocalData();
+    const hasMigrated = this.hasMigratedToCloud();
+    
+    let cloudConversationCount = 0;
+    try {
+      const cloudConversations = await cloudChatHistory.getConversations();
+      cloudConversationCount = cloudConversations.length;
+    } catch (error) {
+      console.warn('Failed to get cloud conversation count:', error);
+    }
+
+    return {
+      hasLocalData: localDataInfo.hasLocalData,
+      hasMigrated,
+      cloudConversationCount,
+      localDataInfo
+    };
   }
 }
 
+// 导出单例实例
 export const chatHistoryMigration = new ChatHistoryMigration();
+export default chatHistoryMigration;
